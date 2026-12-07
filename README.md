@@ -20,6 +20,12 @@ Microsecond GeoIP gateway weaving offline [`ip2region`](https://github.com/lions
 
 ## Quick Start
 
+### Deploy with an AI Agent (One Prompt)
+
+Hand this repository to your coding agent (Claude Code, Codex, etc.) and paste:
+
+> Read `https://github.com/fanbuz/ipweave` and `AGENTS.md`, deploy `ipweave` on my server via Docker (port `18081`, persistent `ipweave-data` volume), verify `/healthz` and IPv4/IPv6/batch endpoints, and send back the access URL and test output.
+
 ### Docker Compose (Recommended)
 
 ```sh

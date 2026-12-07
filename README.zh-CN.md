@@ -20,6 +20,12 @@
 
 ## 快速启动
 
+### AI Agent 一句话部署
+
+直接把本仓库交给你的 AI Agent（Claude Code / Codex 等），发送下面这句话即可：
+
+> 请读取 `https://github.com/fanbuz/ipweave` 和仓库中的 `AGENTS.md`，帮我在目标服务器上用 Docker 部署好 `ipweave`（端口 `18081`、开启持久化卷并按环境配置 `.env`），完成后实测 `/healthz` 与国内外 IPv4/IPv6/批量接口并把状态汇报给我。
+
 ### Docker Compose（推荐）
 
 ```sh
