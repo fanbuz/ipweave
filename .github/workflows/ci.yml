@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }} Test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run sync-xdb
+      - run: npm test
+
+  docker-smoke:
+    name: Docker Build & Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ipweave:ci-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test container
+        run: |
+          docker run -d --name ipweave-smoke -p 18081:18081 -e IPSB_MODE=off -e XDB_AUTO_UPDATE=false ipweave:ci-smoke
+          trap 'docker rm -f ipweave-smoke' EXIT
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:18081/healthz; then
+              echo
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS 'http://127.0.0.1:18081/ip/v1/lookup?ip=223.5.5.5' | grep -q '"CN"'
+          curl -fsS 'http://127.0.0.1:18081/ip/v1/lookup?ip=2001:4860:4860::8888' | grep -q '"US"'

@@ -1,0 +1,22 @@
+services:
+  ipweave:
+    build: .
+    image: ghcr.io/fanbuz/ipweave:latest
+    container_name: ipweave
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${PORT:-18081}:${PORT:-18081}"
+    volumes:
+      - ipweave-data:/app/data
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+volumes:
+  ipweave-data:

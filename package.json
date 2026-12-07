@@ -1,0 +1,38 @@
+{
+  "name": "ipweave",
+  "version": "1.0.0",
+  "description": "Hybrid GeoIP aggregator weaving offline ip2region (v4/v6) with live ASN enrichment & zero-downtime hot reload.",
+  "type": "module",
+  "license": "MIT",
+  "author": "fanbuz",
+  "homepage": "https://github.com/fanbuz/ipweave#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fanbuz/ipweave.git"
+  },
+  "bugs": {
+    "url": "https://github.com/fanbuz/ipweave/issues"
+  },
+  "keywords": [
+    "geoip",
+    "ip2region",
+    "ipv6",
+    "asn",
+    "microservice",
+    "docker",
+    "self-hosted",
+    "ip-geolocation"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "dev": "node --watch src/index.mjs",
+    "test": "node --test test/*.test.mjs",
+    "sync-xdb": "node scripts/sync-xdb.mjs"
+  },
+  "dependencies": {
+    "ip2region.js": "^3.1.8"
+  }
+}

@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a bug or unexpected lookup result
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear summary of the issue and expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps / Request Sample
+      description: Please mask any private keys or internal infrastructure IPs.
+      placeholder: |
+        curl 'http://127.0.0.1:18081/ip/v1/lookup?ip=8.8.8.8'
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Runtime version / Docker image tag / OS
+      placeholder: ghcr.io/fanbuz/ipweave:latest on Linux x86_64
