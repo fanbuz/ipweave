@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadConfig } from './config.mjs'
 import { RegionCache } from './cache.mjs'
+import { loadConfig } from './config.mjs'
 import { MmdbProvider } from './mmdb-provider.mjs'
 import { NetworkClassifier } from './network-classifier.mjs'
 import { createDefaultOnlineEnricher } from './online-providers.mjs'
@@ -13,6 +13,10 @@ import { XdbUpdater } from './xdb-updater.mjs'
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'))
 const config = loadConfig(rootDir)
+
+for (const warning of config.warnings || []) {
+  console.warn(JSON.stringify({ level: 'warn', event: 'config_warning', message: warning }))
+}
 
 const xdbUpdater = new XdbUpdater({ config })
 try {
@@ -35,7 +39,7 @@ const server = createIpRegionServer({
   config,
   regionService,
   xdbUpdater,
-  version: pkg.version || '1.1.0',
+  version: pkg.version || '1.1.1',
 })
 
 server.listen(config.port, config.host, () => {

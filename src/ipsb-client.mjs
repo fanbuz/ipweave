@@ -1,6 +1,6 @@
-import { DEFAULT_BROWSER_UA, UpstreamGeoClient } from './online-providers.mjs'
+import { DEFAULT_USER_AGENT, UpstreamGeoClient } from './online-providers.mjs'
 
-export const DEFAULT_IPSB_UA = DEFAULT_BROWSER_UA
+export const DEFAULT_IPSB_UA = DEFAULT_USER_AGENT
 
 /** Backward-compatible specialization of UpstreamGeoClient for api.ip.sb. */
 export class IpSbClient extends UpstreamGeoClient {

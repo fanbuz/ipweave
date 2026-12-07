@@ -42,19 +42,21 @@ const CRAWLER_PATTERN = /\b(googlebot|bingbot|baiduspider|bytespider|gptbot|clau
 const HOSTING_PATTERN = /\b(cloud|aliyun|alibaba|tencent|huawei|ucloud|aws|amazon|azure|digitalocean|linode|vultr|hetzner|ovh|rackspace|oracle|datacenter|hosting|vps|server|colocation|colo|cogent|akamai|fastly|cloudflare|zenlayer|bgp|google\s*llc)\b|阿里云?|腾讯云?|华为云?|百度云|金山云|京东云|青云|优刻得|机房|数据中心|云计算/i
 const ISP_PATTERN = /电信|移动|联通|广电|铁通|\b(chinanet|cmcc|china\s*(?:telecom|mobile|unicom)|comcast|at&t|verizon|charter|spectrum|telefonica|orange|vodafone|deutsche\s*telekom|ntt|kddi|softbank|telstra|singtel|starhub|hkt|cht|broadband|fiber|residential|telecom)\b/i
 
+function emptyRules() {
+  return { tor: [], hosting: [], crawler: [], anycast: [] }
+}
+
 function loadCustomCidrRules(filePath) {
-  const empty = { tor: [], hosting: [], crawler: [], anycast: [] }
-  if (!filePath || !fs.existsSync(filePath)) return empty
-  try {
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-    return {
-      tor: parseCidrList(raw?.tor || []),
-      hosting: parseCidrList(raw?.hosting || []),
-      crawler: parseCidrList(raw?.crawler || []),
-      anycast: parseCidrList(raw?.anycast || []),
-    }
-  } catch {
-    return empty
+  if (!filePath || !fs.existsSync(filePath)) return emptyRules()
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Risk CIDR configuration must be a JSON object')
+  }
+  return {
+    tor: parseCidrList(raw.tor || []),
+    hosting: parseCidrList(raw.hosting || []),
+    crawler: parseCidrList(raw.crawler || []),
+    anycast: parseCidrList(raw.anycast || []),
   }
 }
 
@@ -65,11 +67,30 @@ function loadCustomCidrRules(filePath) {
 export class NetworkClassifier {
   constructor({ riskCidrPath = '' } = {}) {
     this.riskCidrPath = riskCidrPath
-    this.custom = loadCustomCidrRules(riskCidrPath)
+    this.custom = emptyRules()
+    this.lastError = null
+    this.reload()
+  }
+
+  prepareReload() {
+    return loadCustomCidrRules(this.riskCidrPath)
+  }
+
+  commitReload(nextRules) {
+    if (!nextRules) return false
+    this.custom = nextRules
+    this.lastError = null
+    return true
   }
 
   reload() {
-    this.custom = loadCustomCidrRules(this.riskCidrPath)
+    try {
+      const next = this.prepareReload()
+      return this.commitReload(next)
+    } catch (err) {
+      this.lastError = err?.message || 'Failed to load custom risk CIDRs'
+      return false
+    }
   }
 
   classify({ ip, version, isPrivate, isp = '', organization = '', asnOrganization = '', asn = null }) {
@@ -114,6 +135,19 @@ export class NetworkClassifier {
       isAnycast,
       isTor,
       isCrawler,
+    }
+  }
+
+  getStatus() {
+    return {
+      riskCidrPath: Boolean(this.riskCidrPath),
+      lastError: this.lastError,
+      customCounts: {
+        tor: this.custom.tor.length,
+        hosting: this.custom.hosting.length,
+        crawler: this.custom.crawler.length,
+        anycast: this.custom.anycast.length,
+      },
     }
   }
 }

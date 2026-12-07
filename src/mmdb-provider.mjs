@@ -16,7 +16,7 @@ function loadMmdbReader(filePath) {
 
 /**
  * Optional offline GeoLite2 / DB-IP MMDB reader. Silently disabled when no .mmdb
- * files are mounted, and supports hot reloading via reload().
+ * files are mounted, and supports atomic transactional hot reloading.
  */
 export class MmdbProvider {
   constructor({ cityPath, asnPath } = {}) {
@@ -24,17 +24,40 @@ export class MmdbProvider {
     this.asnPath = asnPath || ''
     this.cityReader = null
     this.asnReader = null
-    this.reload()
+    this.lastError = null
+    try {
+      this.reload()
+    } catch (err) {
+      this.lastError = err?.message || 'Failed to load MMDB database'
+    }
   }
 
   get enabled() {
     return Boolean(this.cityReader || this.asnReader)
   }
 
-  reload() {
-    this.cityReader = loadMmdbReader(this.cityPath)
-    this.asnReader = loadMmdbReader(this.asnPath)
+  prepareReload() {
+    const cityReader = loadMmdbReader(this.cityPath)
+    const asnReader = loadMmdbReader(this.asnPath)
+    return { cityReader, asnReader }
+  }
+
+  commitReload(prepared) {
+    if (!prepared) return this.enabled
+    this.cityReader = prepared.cityReader
+    this.asnReader = prepared.asnReader
+    this.lastError = null
     return this.enabled
+  }
+
+  reload() {
+    try {
+      const next = this.prepareReload()
+      return this.commitReload(next)
+    } catch (err) {
+      this.lastError = err?.message || 'Failed to reload MMDB database'
+      throw err
+    }
   }
 
   lookup(ip) {
@@ -82,6 +105,7 @@ export class MmdbProvider {
       asnLoaded: Boolean(this.asnReader),
       cityDatabaseType: this.cityReader?.metadata?.databaseType || null,
       asnDatabaseType: this.asnReader?.metadata?.databaseType || null,
+      lastError: this.lastError,
     }
   }
 }

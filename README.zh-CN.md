@@ -55,7 +55,7 @@ npm test
 npm start
 ```
 
-> **提示**：`.xdb`（约 46 MB）与可选 `.mmdb` 二进制库不提交进 Git；Docker 构建会自动拉取 `.xdb` 打进镜像，以空目录启动且开启 `XDB_UPDATE_ON_START_IF_MISSING=true` 时也会自动拉取就绪。
+> **提示**：`.xdb`（约 46 MB）与可选 `.mmdb` 二进制库不提交进 Git；Docker 构建会自动拉取 `.xdb` 打进镜像，以空目录启动且开启 `XDB_UPDATE_ON_START_IF_MISSING=true` 时也会自动拉取就绪。默认 `ONLINE_MODE=auto` 下非中国区或字段缺失的公网 IP 会请求外部 `api.ip.sb` / `ipwho.is` 补全 ASN 与城市；零外网/严格隐私环境请设置 `ONLINE_MODE=off`（或 `IPSB_MODE=off`）。
 
 ---
 
@@ -69,7 +69,7 @@ GET /ip/v1/lookup?ip=8.8.8.8
 ```
 
 常用查询参数：
-- `ip`（可选）：IPv4、IPv6 或 `::ffff:x.x.x.x`。省略时按 `CF-Connecting-IP` → `X-Forwarded-For` → `X-Real-IP` → Socket 提取调用方 IP（若配了 `TRUSTED_PROXIES` 仅信任来自可信网段的代理头）。
+- `ip`（可选）：IPv4、IPv6 或 `::ffff:x.x.x.x`。省略或为空白时仅在 `TRUST_PROXY_HEADERS=true` 且直连代理匹配 `TRUSTED_PROXIES` 时解析代理头（`CF-Connecting-IP` 另需显式开启 `TRUST_CF_HEADER=true`），否则回退 Socket 地址。
 - `provider`（可选）：`auto`（默认）| `ip2region` | `mmdb` | `cached`（零外网复用缓存）| `ipsb` | `ipwhois` | `enrich`。
 - `enrich`（可选）：`1` / `true` 等价于强制线上补全。
 - `lang`（可选）：`auto`（默认）| `zh`（统一中文国家/省市）| `en`（统一英文）。
@@ -88,11 +88,12 @@ Content-Type: application/json
 
 ### 3. Web 调试台、监控与管理接口
 
-- `GET /` — 零依赖内置单页 GeoIP 调试台
+- `GET /` — 零依赖内置单页 GeoIP 调试台（可通过 `PLAYGROUND_ENABLED=false` 关闭）
 - `GET /ip/v1/self` — 返回访客自身 IP 归属地及 `device` / `browser` / `os` / `timestamp`
 - `GET /openapi.json` — OpenAPI 3.1.0 接口描述文档
-- `GET /healthz`（`GET /ip/healthz`）— 服务与各上游健康检查 JSON
-- `GET /metrics` — Prometheus / OpenMetrics 监控指标
+- `GET /healthz`（`GET /ip/healthz`）— 进程存活与子系统状态 JSON
+- `GET /readyz`（`GET /ip/readyz`）— 就绪检查（加载 `.xdb` 或 `.mmdb` 返回 `200`，否则 `503`；Docker `HEALTHCHECK` 使用）
+- `GET /metrics` — Prometheus / OpenMetrics 监控指标（支持可选 `METRICS_TOKEN` 鉴权）
 - `POST /ip/v1/admin/sync` — 需显式配置 `ADMIN_TOKEN` 方可触发手动库更新与热重载
 
 ---
@@ -104,23 +105,29 @@ Content-Type: application/json
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `PORT` | `18081` | 监听端口 |
+| `PLAYGROUND_ENABLED` | `true` | 是否开放 `/` 内置 Web 调试台（`false` 返回 `404`） |
 | `DEFAULT_LANG` | `auto` | 默认输出语言规范（`auto` \| `zh` \| `en`） |
 | `XDB_CACHE_POLICY` | `content` | `content`（全内存约 48 MB，性能最优）/ `vectorIndex` / `file` |
 | `XDB_AUTO_UPDATE` | `true` | 是否开启定时检查更新与内存热重载 |
 | `XDB_UPDATE_INTERVAL_HOURS` | `168` | 更新周期（小时，默认 7 天） |
+| `XDB_MAX_MB` | `128` | 单次 `.xdb` 下载允许的最大体积（MiB） |
 | `XDB_V4_URL` / `XDB_V6_URL` | 官方 GitHub Raw | 支持逗号分隔多镜像地址按顺序回退 |
 | `MMDB_CITY_PATH` / `MMDB_ASN_PATH` | `./data/GeoLite2-*.mmdb` | 可选挂载离线 `.mmdb` 数据库 |
 | `RISK_CIDR_PATH` | `./data/risk-cidrs.json` | 可选自定义 `{ tor, hosting, crawler, anycast }` CIDR JSON |
 | `ONLINE_MODE`（`IPSB_MODE`） | `auto` | `auto` \| `enrich` \| `fallback` \| `off` |
 | `ONLINE_PROVIDERS` | `ipsb,ipwhois` | 在线补全容灾顺序链 |
-| `TRUST_PROXY_HEADERS` | `true` | 是否启用代理头客户端 IP 提取 |
-| `TRUSTED_PROXIES` | 空 | 可选可信代理网段白名单（如 `127.0.0.1,10.0.0.0/8`） |
-| `RATE_LIMIT_RPM` | `0` | 入站每客户端每分钟请求上限（`0` 不限制） |
+| `TRUST_PROXY_HEADERS` | `false` | 是否启用代理头提取（未配 `TRUSTED_PROXIES` 时默认 fail-closed 忽略） |
+| `TRUSTED_PROXIES` | 空 | 可信代理 CIDR 白名单（启用 `TRUST_PROXY_HEADERS=true` 时必填） |
+| `TRUST_CF_HEADER` | `false` | 是否信任 `CF-Connecting-IP`（仅 Cloudflare 前置代理场景开启） |
+| `RATE_LIMIT_RPM` | `0` | 入站每客户端每分钟请求上限（`0` 不限制；批量接口按去重有效 IP 数扣减配额） |
+| `RATE_LIMIT_MAX_BUCKETS` | `10000` | 限流器客户端桶 LRU 最大容量 |
 | `API_KEY` | 空 | 可选访问密钥（逗号分隔），支持 `Bearer` 或 `X-API-Key` |
 | `ADMIN_TOKEN` | 空 | 可选管理密钥，用于开启 `POST /ip/v1/admin/sync` |
+| `METRICS_TOKEN` | 空 | 可选监控密钥，保护 `/metrics`（支持 `Bearer` 或 `X-Metrics-Token`） |
 
 ## 致谢与许可
 
 - 离线核心库与绑定基于 [`lionsoul2014/ip2region`](https://github.com/lionsoul2014/ip2region)（`ip2region.js`，ISC 协议），可选 MMDB 读取基于 [`maxmind`](https://www.npmjs.com/package/maxmind)（MIT 协议）。
+- 若自行挂载 MaxMind GeoLite2（[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)）或 DB-IP Lite（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）等第三方 MMDB 库，请遵循对应数据署名与授权要求。
 - 在线 ASN / 泛播补全可选对接 [`api.ip.sb`](https://ip.sb/api/) 与 [`ipwho.is`](https://ipwho.is/)。
 - 本项目基于 [MIT License](LICENSE) 开源。

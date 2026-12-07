@@ -115,7 +115,7 @@ function mergeExternalGeo(base, ext, sourceLabel, { preserveEnglishNames = false
   // Outside China or on cross-region BGP mismatch, adopt ext's cohesive geo tuple
   const useExtGeo = Boolean(ext.country)
   const sameCountry = Boolean(base.countryCode && ext.countryCode && base.countryCode === ext.countryCode)
-  const countryCode = useExtGeo ? (ext.countryCode || base.countryCode) : base.countryCode
+  const countryCode = useExtGeo ? ext.countryCode || base.countryCode : base.countryCode
   const country = useExtGeo ? ext.country : base.country
   const province = useExtGeo ? ext.province : base.province
   const city = useExtGeo ? ext.city : base.city
@@ -171,6 +171,7 @@ export class RegionService {
     this.mmdbProvider =
       mmdbProvider || new MmdbProvider({ cityPath: config.mmdbCityPath, asnPath: config.mmdbAsnPath })
     this.classifier = classifier || new NetworkClassifier({ riskCidrPath: config.riskCidrPath })
+    this.cacheEpoch = 0
 
     this.v4Searcher = createSearcher(IPv4, config.xdbV4Path, config.cachePolicy, config.verifyXdb)
     this.v6Searcher = createSearcher(IPv6, config.xdbV6Path, config.cachePolicy, config.verifyXdb)
@@ -188,29 +189,51 @@ export class RegionService {
     }
   }
 
+  hasOfflineDatabase(version = null) {
+    if (this.mmdbProvider?.enabled) return true
+    if (version === 4) return Boolean(this.v4Searcher)
+    if (version === 6) return Boolean(this.v6Searcher)
+    return Boolean(this.v4Searcher || this.v6Searcher)
+  }
+
   /**
    * Atomically swap in-memory searchers, optional MMDB readers, and risk rules;
    * keeps existing instances untouched if loading replacement fails.
    */
   reloadXdb() {
-    const nextV4 = createSearcher(IPv4, this.config.xdbV4Path, this.config.cachePolicy, this.config.verifyXdb)
-    const nextV6 = createSearcher(IPv6, this.config.xdbV6Path, this.config.cachePolicy, this.config.verifyXdb)
-    if (!nextV4 && !nextV6 && !this.mmdbProvider?.enabled) {
-      throw new Error('Reload aborted: neither v4 nor v6 xdb could be loaded')
+    let nextV4 = null
+    let nextV6 = null
+    let nextMmdb = null
+
+    try {
+      nextV4 = createSearcher(IPv4, this.config.xdbV4Path, this.config.cachePolicy, this.config.verifyXdb)
+      nextV6 = createSearcher(IPv6, this.config.xdbV6Path, this.config.cachePolicy, this.config.verifyXdb)
+      nextMmdb = this.mmdbProvider ? this.mmdbProvider.prepareReload() : null
+
+      const nextMmdbEnabled = Boolean(nextMmdb?.cityReader || nextMmdb?.asnReader)
+      if (!nextV4 && !nextV6 && !nextMmdbEnabled) {
+        throw new Error('Reload aborted: neither v4 nor v6 xdb could be loaded')
+      }
+
+      const prevV4 = this.v4Searcher
+      const prevV6 = this.v6Searcher
+      this.v4Searcher = nextV4
+      this.v6Searcher = nextV6
+      this.mmdbProvider?.commitReload(nextMmdb)
+      this.classifier?.reload()
+
+      this.cacheEpoch += 1
+      this.cache?.clear()
+      this.metrics.xdbReloads += 1
+
+      closeSearcherSafely(prevV4)
+      closeSearcherSafely(prevV6)
+      return true
+    } catch (err) {
+      closeSearcherSafely(nextV4)
+      closeSearcherSafely(nextV6)
+      throw err
     }
-
-    const prevV4 = this.v4Searcher
-    const prevV6 = this.v6Searcher
-    this.v4Searcher = nextV4
-    this.v6Searcher = nextV6
-    this.mmdbProvider?.reload()
-    this.classifier?.reload()
-    this.cache?.clear()
-    this.metrics.xdbReloads += 1
-
-    closeSearcherSafely(prevV4)
-    closeSearcherSafely(prevV6)
-    return true
   }
 
   getStatus() {
@@ -219,7 +242,9 @@ export class RegionService {
       cachePolicy: this.config.cachePolicy,
       ipv4Loaded: Boolean(this.v4Searcher),
       ipv6Loaded: Boolean(this.v6Searcher),
+      ready: this.hasOfflineDatabase(),
       mmdb: this.mmdbProvider ? this.mmdbProvider.getStatus() : null,
+      classifier: this.classifier?.getStatus ? this.classifier.getStatus() : null,
       ipsbMode: this.config.ipsbMode || 'off',
       onlineProviders: this.config.onlineProviders || [],
       metrics: {
@@ -239,7 +264,9 @@ export class RegionService {
       return cached
     }
 
+    const epochAtStart = this.cacheEpoch
     const searcher = version === 4 ? this.v4Searcher : this.v6Searcher
+    const mmdb = this.mmdbProvider
     let base = {
       ip,
       version,
@@ -269,15 +296,18 @@ export class RegionService {
       }
     }
 
-    if (this.mmdbProvider?.enabled) {
-      const mmdb = this.mmdbProvider.lookup(ip)
-      if (mmdb) {
+    if (mmdb?.enabled && epochAtStart === this.cacheEpoch) {
+      const mmdbData = mmdb.lookup(ip)
+      if (mmdbData) {
         this.metrics.mmdbHits += 1
-        base = mergeExternalGeo(base, mmdb, 'mmdb', { preserveEnglishNames: true })
+        base = mergeExternalGeo(base, mmdbData, 'mmdb', { preserveEnglishNames: true })
       }
     }
 
-    this.cache?.set(cacheKey, base)
+    // Only write back to cache if no reload happened during this in-flight lookup
+    if (epochAtStart === this.cacheEpoch) {
+      this.cache?.set(cacheKey, base)
+    }
     return base
   }
 
@@ -310,10 +340,17 @@ export class RegionService {
       }
     } else {
       const base = await this._lookupOffline(ip, version)
+      const hasOfflineForVersion = this.hasOfflineDatabase(version)
       const { mode, targetId } = normalizeProvider(provider, this.config.ipsbMode || 'off')
 
       if (!this.onlineEnricher?.enabled || !shouldQueryOnline(base, mode)) {
         if (!base.country) {
+          if (hasOfflineForVersion) {
+            throw new IpRegionError(`No geolocation record found for IPv${version} address`, {
+              status: 404,
+              code: 'REGION_NOT_FOUND',
+            })
+          }
           throw new IpRegionError(`IPv${version} database not loaded`, {
             status: 503,
             code: 'XDB_NOT_LOADED',
@@ -328,10 +365,21 @@ export class RegionService {
 
         if (!hit) {
           if (!base.country) {
-            throw new IpRegionError('IP geolocation upstream unavailable', {
-              status: 503,
-              code: 'LOOKUP_UNAVAILABLE',
-            })
+            if (mode === 'cached' && hasOfflineForVersion) {
+              throw new IpRegionError(`No geolocation record found for IPv${version} address`, {
+                status: 404,
+                code: 'REGION_NOT_FOUND',
+              })
+            }
+            throw new IpRegionError(
+              hasOfflineForVersion
+                ? 'IP geolocation upstream unavailable'
+                : `IPv${version} database not loaded and upstream unavailable`,
+              {
+                status: 503,
+                code: 'LOOKUP_UNAVAILABLE',
+              }
+            )
           }
           resolved = base
         } else {

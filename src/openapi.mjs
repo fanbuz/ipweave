@@ -1,4 +1,67 @@
-export function buildOpenApiSpec({ version = '1.1.0' } = {}) {
+const PROVIDER_ENUM = ['auto', 'ip2region', 'mmdb', 'enrich', 'fallback', 'cached', 'ipsb', 'ipwhois']
+
+const COMMON_LOOKUP_PARAMS = [
+  { name: 'provider', in: 'query', schema: { type: 'string', enum: PROVIDER_ENUM } },
+  { name: 'enrich', in: 'query', schema: { type: 'string', enum: ['1', 'true', 'yes'] } },
+  { name: 'lang', in: 'query', schema: { type: 'string', enum: ['auto', 'zh', 'en'] } },
+  { name: 'fields', in: 'query', schema: { type: 'string' }, description: 'Comma-separated field projection list' },
+]
+
+function buildSingleLookupOperation(summary, includeIpParam) {
+  return {
+    summary,
+    security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }, {}],
+    parameters: [
+      ...(includeIpParam
+        ? [{ name: 'ip', in: 'query', schema: { type: 'string' }, description: 'Target IP; auto-detected when omitted' }]
+        : []),
+      ...COMMON_LOOKUP_PARAMS,
+    ],
+    responses: {
+      '200': {
+        description: includeIpParam ? 'GeoIP result' : 'Caller GeoIP & User-Agent JSON',
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              properties: {
+                code: { type: 'integer', example: 200 },
+                success: { type: 'boolean', example: true },
+                data: { $ref: '#/components/schemas/GeoResult' },
+              },
+            },
+          },
+        },
+      },
+      '400': { description: 'Invalid IP address or request' },
+      '401': { description: 'Invalid or missing API key' },
+      '404': { description: 'No geolocation record found for target IP' },
+      '429': { description: 'Inbound rate limit exceeded' },
+      '503': { description: 'Required offline database not loaded or upstream unavailable' },
+    },
+  }
+}
+
+export function buildOpenApiSpec({ version = '1.1.1' } = {}) {
+  const singleLookupPath = {
+    get: buildSingleLookupOperation('Lookup single IPv4/IPv6 address', true),
+  }
+  const healthPath = {
+    get: {
+      summary: 'Liveness check & subsystem status',
+      responses: { '200': { description: 'Healthy status JSON' } },
+    },
+  }
+  const readyPath = {
+    get: {
+      summary: 'Readiness check requiring at least one loaded offline database (xdb or mmdb)',
+      responses: {
+        '200': { description: 'Ready status JSON' },
+        '503': { description: 'Not ready: no offline IP database loaded' },
+      },
+    },
+  }
+
   return {
     openapi: '3.1.0',
     info: {
@@ -13,6 +76,8 @@ export function buildOpenApiSpec({ version = '1.1.0' } = {}) {
       securitySchemes: {
         BearerAuth: { type: 'http', scheme: 'bearer' },
         ApiKeyHeader: { type: 'apiKey', in: 'header', name: 'X-API-Key' },
+        AdminTokenHeader: { type: 'apiKey', in: 'header', name: 'X-Admin-Token' },
+        MetricsTokenHeader: { type: 'apiKey', in: 'header', name: 'X-Metrics-Token' },
       },
       schemas: {
         GeoResult: {
@@ -45,70 +110,50 @@ export function buildOpenApiSpec({ version = '1.1.0' } = {}) {
       },
     },
     paths: {
-      '/healthz': {
-        get: {
-          summary: 'Health check & subsystem status',
-          responses: { '200': { description: 'Healthy status JSON' } },
-        },
-      },
+      '/healthz': healthPath,
+      '/ip/healthz': healthPath,
+      '/readyz': readyPath,
+      '/ip/readyz': readyPath,
       '/metrics': {
         get: {
           summary: 'Prometheus / OpenMetrics metrics',
-          responses: { '200': { description: 'Prometheus text exposition format' } },
+          security: [{ BearerAuth: [] }, { MetricsTokenHeader: [] }, {}],
+          responses: {
+            '200': { description: 'Prometheus text exposition format' },
+            '401': { description: 'Invalid or missing metrics token when METRICS_TOKEN is configured' },
+          },
         },
       },
-      '/ip/v1/lookup': {
+      '/openapi.json': {
         get: {
-          summary: 'Lookup single IPv4/IPv6 address',
+          summary: 'OpenAPI 3.1 specification document',
+          responses: { '200': { description: 'OpenAPI JSON document' } },
+        },
+      },
+      '/ip/v1/lookup': singleLookupPath,
+      '/ip/v1/region': singleLookupPath,
+      '/ip/v1/self': {
+        get: buildSingleLookupOperation('Lookup caller IP + parsed User-Agent metadata', false),
+      },
+      '/ip/v1/batch': {
+        get: {
+          summary: 'Batch IP lookup via comma-separated query parameter with request deduplication',
           security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }, {}],
           parameters: [
-            { name: 'ip', in: 'query', schema: { type: 'string' }, description: 'Target IP; auto-detected when omitted' },
-            { name: 'provider', in: 'query', schema: { type: 'string', enum: ['auto', 'ip2region', 'mmdb', 'cached', 'ipsb', 'ipwhois'] } },
-            { name: 'enrich', in: 'query', schema: { type: 'string', enum: ['1', 'true'] } },
-            { name: 'lang', in: 'query', schema: { type: 'string', enum: ['auto', 'zh', 'en'] } },
-            { name: 'fields', in: 'query', schema: { type: 'string' }, description: 'Comma-separated field projection list' },
+            { name: 'ips', in: 'query', required: true, schema: { type: 'string' }, description: 'Comma-separated IPv4/IPv6 list' },
+            ...COMMON_LOOKUP_PARAMS,
           ],
           responses: {
-            '200': {
-              description: 'GeoIP result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      code: { type: 'integer', example: 200 },
-                      success: { type: 'boolean', example: true },
-                      data: { $ref: '#/components/schemas/GeoResult' },
-                    },
-                  },
-                },
-              },
-            },
-            '400': { description: 'Invalid IP address' },
+            '200': { description: 'Batch results array' },
+            '400': { description: 'Invalid batch request or batch limit exceeded' },
             '401': { description: 'Invalid or missing API key' },
             '429': { description: 'Inbound rate limit exceeded' },
           },
         },
-      },
-      '/ip/v1/self': {
-        get: {
-          summary: 'Lookup caller IP + parsed User-Agent metadata',
-          parameters: [
-            { name: 'lang', in: 'query', schema: { type: 'string', enum: ['auto', 'zh', 'en'] } },
-            { name: 'provider', in: 'query', schema: { type: 'string' } },
-            { name: 'enrich', in: 'query', schema: { type: 'string' } },
-          ],
-          responses: { '200': { description: 'Caller GeoIP & User-Agent JSON' } },
-        },
-      },
-      '/ip/v1/batch': {
         post: {
-          summary: 'Batch IP lookup with request deduplication',
-          parameters: [
-            { name: 'provider', in: 'query', schema: { type: 'string', default: 'ip2region' } },
-            { name: 'lang', in: 'query', schema: { type: 'string', enum: ['auto', 'zh', 'en'] } },
-            { name: 'fields', in: 'query', schema: { type: 'string' } },
-          ],
+          summary: 'Batch IP lookup via JSON body with request deduplication',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }, {}],
+          parameters: COMMON_LOOKUP_PARAMS,
           requestBody: {
             required: true,
             content: {
@@ -116,18 +161,51 @@ export function buildOpenApiSpec({ version = '1.1.0' } = {}) {
                 schema: {
                   type: 'object',
                   required: ['ips'],
-                  properties: { ips: { type: 'array', items: { type: 'string' } } },
+                  properties: {
+                    ips: { type: 'array', items: { type: 'string' } },
+                    provider: { type: 'string', enum: PROVIDER_ENUM, default: 'ip2region' },
+                    lang: { type: 'string', enum: ['auto', 'zh', 'en'] },
+                    fields: { type: 'array', items: { type: 'string' } },
+                  },
                 },
               },
             },
           },
-          responses: { '200': { description: 'Batch results array' } },
+          responses: {
+            '200': { description: 'Batch results array' },
+            '400': { description: 'Malformed JSON, invalid batch request, or batch limit exceeded' },
+            '401': { description: 'Invalid or missing API key' },
+            '413': { description: 'Payload exceeds 64KB limit' },
+            '429': { description: 'Inbound rate limit exceeded' },
+          },
         },
       },
       '/ip/v1/admin/sync': {
         post: {
           summary: 'Trigger manual xdb download & hot reload (requires ADMIN_TOKEN)',
-          responses: { '200': { description: 'Sync summary' }, '401': { description: 'Unauthorized' }, '403': { description: 'Disabled' } },
+          security: [{ AdminTokenHeader: [] }, { BearerAuth: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    force: { type: 'boolean', default: false },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'Sync summary' },
+            '400': { description: 'Malformed JSON body' },
+            '401': { description: 'Invalid or missing admin token' },
+            '403': { description: 'Admin sync is disabled (ADMIN_TOKEN unset)' },
+            '413': { description: 'Payload exceeds 64KB limit' },
+            '502': { description: 'Upstream xdb sync failed (partial results included when available)' },
+            '503': { description: 'XDB updater not initialized' },
+          },
         },
       },
     },

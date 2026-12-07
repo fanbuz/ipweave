@@ -54,6 +54,7 @@ export const PLAYGROUND_HTML = `<!doctype html>
       </div>
       <div class="links">
         <a href="/healthz" target="_blank">/healthz</a>
+        <a href="/readyz" target="_blank">/readyz</a>
         <a href="/metrics" target="_blank">/metrics</a>
         <a href="/openapi.json" target="_blank">/openapi.json</a>
       </div>
@@ -65,6 +66,9 @@ export const PLAYGROUND_HTML = `<!doctype html>
         <select name="provider">
           <option value="auto">provider: auto</option>
           <option value="ip2region">provider: ip2region</option>
+          <option value="mmdb">provider: mmdb</option>
+          <option value="enrich">provider: enrich</option>
+          <option value="fallback">provider: fallback</option>
           <option value="ipsb">provider: ipsb</option>
           <option value="ipwhois">provider: ipwhois</option>
           <option value="cached">provider: cached</option>

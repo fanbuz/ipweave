@@ -89,8 +89,21 @@ export function loadConfig(rootDir = process.cwd(), env = process.env) {
     return path.isAbsolute(p) ? p : path.resolve(rootDir, p)
   }
 
+  const warnings = []
   const ipsbEnabled = parseBool(env.IPSB_ENABLED, true)
-  const rawMode = env.ONLINE_MODE !== undefined ? env.ONLINE_MODE : env.IPSB_MODE
+  const hasOnlineMode = env.ONLINE_MODE !== undefined && env.ONLINE_MODE !== ''
+  const hasIpsbMode = env.IPSB_MODE !== undefined && env.IPSB_MODE !== ''
+  if (
+    hasOnlineMode &&
+    hasIpsbMode &&
+    String(env.ONLINE_MODE).trim().toLowerCase() !== String(env.IPSB_MODE).trim().toLowerCase()
+  ) {
+    warnings.push(
+      `Both ONLINE_MODE (${env.ONLINE_MODE}) and IPSB_MODE (${env.IPSB_MODE}) are set; using ONLINE_MODE.`
+    )
+  }
+
+  const rawMode = hasOnlineMode ? env.ONLINE_MODE : env.IPSB_MODE
   const onlineMode = normalizeOnlineMode(rawMode, ipsbEnabled)
   const rawProviders = parseCsvList(env.ONLINE_PROVIDERS).map(s => s.toLowerCase())
   const onlineProviders =
@@ -103,6 +116,12 @@ export function loadConfig(rootDir = process.cwd(), env = process.env) {
   const xdbV4Urls = parseCsvList(env.XDB_V4_URL)
   const xdbV6Urls = parseCsvList(env.XDB_V6_URL)
   const trustedProxiesRaw = parseCsvList(env.TRUSTED_PROXIES)
+  const trustProxyHeaders = parseBool(env.TRUST_PROXY_HEADERS, false)
+  if (trustProxyHeaders && trustedProxiesRaw.length === 0) {
+    warnings.push(
+      'TRUST_PROXY_HEADERS=true has no effect until TRUSTED_PROXIES CIDRs are configured.'
+    )
+  }
 
   return {
     host: String(env.HOST || '0.0.0.0').trim(),
@@ -119,18 +138,23 @@ export function loadConfig(rootDir = process.cwd(), env = process.env) {
     xdbUpdateIntervalMs: positiveInt(env.XDB_UPDATE_INTERVAL_HOURS, 168) * 3600 * 1000,
     xdbUpdateOnStartIfMissing: parseBool(env.XDB_UPDATE_ON_START_IF_MISSING, true),
     xdbUpdateTimeoutMs: positiveInt(env.XDB_UPDATE_TIMEOUT_MS, 120000),
+    xdbMaxBytes: positiveInt(env.XDB_MAX_MB, 128) * 1024 * 1024,
     cachePolicy: normalizeCachePolicy(env.XDB_CACHE_POLICY),
     verifyXdb: parseBool(env.VERIFY_XDB, true),
     cacheMaxEntries: positiveInt(env.CACHE_MAX_ENTRIES, 10000),
     cacheTtlMs: positiveInt(env.CACHE_TTL_SECONDS, 3600) * 1000,
     batchMaxSize: positiveInt(env.BATCH_MAX_SIZE, 100),
-    trustProxyHeaders: parseBool(env.TRUST_PROXY_HEADERS, true),
+    trustProxyHeaders,
     trustedProxies: parseCidrList(trustedProxiesRaw),
     trustedProxiesRaw,
+    trustCfHeader: parseBool(env.TRUST_CF_HEADER, false),
     rateLimitRpm: nonNegativeInt(env.RATE_LIMIT_RPM, 0),
+    rateLimitMaxBuckets: positiveInt(env.RATE_LIMIT_MAX_BUCKETS, 10000),
     allowedOrigins,
     apiKeys: parseCsvList(env.API_KEY),
     adminToken: String(env.ADMIN_TOKEN || '').trim(),
+    metricsToken: String(env.METRICS_TOKEN || '').trim(),
+    playgroundEnabled: parseBool(env.PLAYGROUND_ENABLED, true),
     ipsbEnabled,
     ipsbMode: onlineMode,
     onlineProviders,
@@ -141,5 +165,6 @@ export function loadConfig(rootDir = process.cwd(), env = process.env) {
     ipsbCacheTtlMs: positiveInt(env.IPSB_CACHE_TTL_SECONDS, 86400) * 1000,
     ipsbCooldownMs: positiveInt(env.IPSB_COOLDOWN_SECONDS, 60) * 1000,
     ipsbUserAgent: String(env.IPSB_USER_AGENT || '').trim(),
+    warnings,
   }
 }

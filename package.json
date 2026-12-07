@@ -1,6 +1,7 @@
 {
   "name": "ipweave",
-  "version": "1.1.0",
+  "version": "1.1.1",
+  "private": true,
   "description": "Hybrid GeoIP aggregator weaving offline ip2region (v4/v6) with live ASN enrichment & zero-downtime hot reload.",
   "type": "module",
   "license": "MIT",

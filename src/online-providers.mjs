@@ -1,7 +1,21 @@
 import { RegionCache } from './cache.mjs'
 
-export const DEFAULT_BROWSER_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+export const DEFAULT_USER_AGENT = 'ipweave/1.1.1 (+https://github.com/fanbuz/ipweave)'
+// Backward-compatible alias for downstream callers importing DEFAULT_BROWSER_UA
+export const DEFAULT_BROWSER_UA = DEFAULT_USER_AGENT
+
+function sanitizeErrorMessage(err) {
+  const raw = String(err?.message || '').trim()
+  if (!raw) return 'upstream request failed'
+  return raw.replace(/https?:\/\/[^\s)]+/gi, matched => {
+    try {
+      const parsed = new URL(matched)
+      return `${parsed.origin}${parsed.pathname}`
+    } catch {
+      return matched.replace(/[?#].*$/, '')
+    }
+  })
+}
 
 function cleanText(val) {
   const s = String(val ?? '').trim()
@@ -108,7 +122,7 @@ export class UpstreamGeoClient {
     buildUrl,
     parsePayload,
     timeoutMs = 2500,
-    userAgent = DEFAULT_BROWSER_UA,
+    userAgent = DEFAULT_USER_AGENT,
     cacheMaxEntries = 5000,
     cacheTtlMs = 24 * 3600 * 1000,
     cooldownMs = 60 * 1000,
@@ -125,7 +139,7 @@ export class UpstreamGeoClient {
     this.buildUrl = buildUrl || builtin.buildUrl
     this.parsePayload = parsePayload || builtin.parsePayload
     this.timeoutMs = timeoutMs
-    this.userAgent = userAgent || DEFAULT_BROWSER_UA
+    this.userAgent = userAgent || DEFAULT_USER_AGENT
     this.cooldownMs = cooldownMs
     this.maxPerSecond = maxPerSecond
     this.maxPerMinute = maxPerMinute
@@ -245,7 +259,7 @@ export class UpstreamGeoClient {
     } catch (err) {
       this.metrics.errors += 1
       this.consecutiveErrors += 1
-      this.metrics.lastError = err?.message || `${this.name} request failed`
+      this.metrics.lastError = sanitizeErrorMessage(err) || `${this.name} request failed`
 
       const status = Number(err?.status)
       if (status === 429 || status === 403 || this.consecutiveErrors >= 3) {

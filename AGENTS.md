@@ -12,10 +12,10 @@ This file helps coding agents (Claude Code, Codex, OpenClaw, Cursor, etc.) deplo
 2. **Prepare configuration (`.env`)**:
    - Copy `.env.example` to `.env` (`chmod 600 .env`) and adjust only what the user asked for:
      - `PORT` (default `18081`)
-     - `IPSB_MODE` (`auto` default; set `off` for air-gapped environments)
+     - `ONLINE_MODE` / `IPSB_MODE` (`auto` default; set `off` for strict zero-egress / air-gapped environments so non-CN lookups never hit external `api.ip.sb` / `ipwho.is`)
      - `XDB_AUTO_UPDATE` (`true` default) and optional fallback mirror URLs in `XDB_V4_URL` / `XDB_V6_URL` for hosts with restricted GitHub access
-     - `API_KEY` / `ADMIN_TOKEN` if exposing beyond trusted private networks
-     - `TRUST_PROXY_HEADERS` (`false` if exposed directly without a trusted reverse proxy)
+     - `API_KEY` / `ADMIN_TOKEN` / `METRICS_TOKEN` / `PLAYGROUND_ENABLED=false` when exposing beyond trusted private networks
+     - `TRUST_PROXY_HEADERS` (`false` default) and `TRUSTED_PROXIES` (required non-empty CIDR list when `TRUST_PROXY_HEADERS=true`; leave `TRUST_CF_HEADER=false` unless fronted strictly by Cloudflare)
 
 3. **Start the service**:
    - **Prebuilt GHCR image (fastest)**:
@@ -25,15 +25,16 @@ This file helps coding agents (Claude Code, Codex, OpenClaw, Cursor, etc.) deplo
    - Keep the named volume `ipweave-data:/app/data` (or writable `uid=1000` directory) so `.xdb` auto-updates persist across restarts.
 
 4. **Verify after deployment (mandatory)**:
-   - Wait until container health is `healthy` (`docker inspect -f '{{.State.Health.Status}}' ipweave`).
+   - Wait until container health is `healthy` (`docker inspect -f '{{.State.Health.Status}}' ipweave`, backed by `/readyz`).
    - Run live HTTP assertions against the deployed endpoint:
-     - `GET /healthz` -> `200`, `ipv4Loaded: true`, `ipv6Loaded: true`
+     - `GET /healthz` -> `200`, `status: "ok"`
+     - `GET /readyz` -> `200`, `ipv4Loaded: true` (or `ipv6Loaded: true` / `mmdb.enabled: true`)
      - `GET /ip/v1/lookup?ip=223.5.5.5` -> `200`, CN region fields populated
-     - `GET /ip/v1/lookup?ip=8.8.8.8` -> `200`, US fields (and `asn` if `IPSB_MODE=auto` and outbound HTTPS works)
+     - `GET /ip/v1/lookup?ip=8.8.8.8` -> `200`, US fields (and `asn` if `ONLINE_MODE=auto` and outbound HTTPS works)
      - `GET /ip/v1/lookup?ip=2001:4860:4860::8888` -> `200`, `version: 6`
      - `GET /ip/v1/lookup?ip=10.0.0.1` -> `200`, `isPrivate: true`
      - `POST /ip/v1/batch` with `{"ips":["223.5.5.5","10.0.0.1"]}` -> `200`
 
 5. **Security & cleanup**:
    - Do not leave temporary SSH sockets, password files, or unencrypted tokens on disk.
-   - Do not commit `.env` or downloaded `data/*.xdb` binaries to Git.
+   - Do not commit `.env`, local `.mmdb` databases, or downloaded `data/*.xdb` binaries to Git.

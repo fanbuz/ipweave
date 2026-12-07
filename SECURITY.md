@@ -10,4 +10,6 @@ Instead, please report it privately via [GitHub Security Advisories](https://git
 
 - Set `API_KEY` when exposing `ipweave` to untrusted networks.
 - Keep `ADMIN_TOKEN` unset unless you explicitly need remote `POST /ip/v1/admin/sync` triggers, and never reuse `API_KEY` as `ADMIN_TOKEN`.
-- Set `TRUST_PROXY_HEADERS=false` if `ipweave` is reachable directly without a trusted reverse proxy stripping spoofed `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` headers.
+- Keep `TRUST_PROXY_HEADERS=false` (the default) when reachable directly without a reverse proxy; when enabling `TRUST_PROXY_HEADERS=true`, always configure `TRUSTED_PROXIES` with exact proxy IPs/CIDRs (empty `TRUSTED_PROXIES` fails closed).
+- Leave `TRUST_CF_HEADER=false` unless traffic enters strictly through Cloudflare from a trusted proxy CIDR.
+- Set `METRICS_TOKEN` and `PLAYGROUND_ENABLED=false` in hardened public or semi-trusted deployments.

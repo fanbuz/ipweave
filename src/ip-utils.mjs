@@ -1,8 +1,23 @@
 import net from 'node:net'
 
+function hexMappedIpv4ToDotted(s) {
+  const segs = expandIpv6Segments(s)
+  if (!segs) return null
+  const isV4Mapped =
+    segs[0] === 0 &&
+    segs[1] === 0 &&
+    segs[2] === 0 &&
+    segs[3] === 0 &&
+    segs[4] === 0 &&
+    segs[5] === 0xffff
+  if (!isV4Mapped) return null
+  return `${(segs[6] >>> 8) & 0xff}.${segs[6] & 0xff}.${(segs[7] >>> 8) & 0xff}.${segs[7] & 0xff}`
+}
+
 /**
  * Normalize raw IPv4/IPv6 strings: strip whitespace, brackets, IPv6 zone IDs,
- * and IPv4-mapped IPv6 prefixes (`::ffff:x.x.x.x`). Returns null if invalid.
+ * and IPv4-mapped IPv6 forms (both `::ffff:a.b.c.d` and hex `::ffff:7f00:1`).
+ * Returns null if invalid.
  */
 export function normalizeIp(raw) {
   if (typeof raw !== 'string') return null
@@ -17,14 +32,54 @@ export function normalizeIp(raw) {
   if (s.startsWith('[') && s.endsWith(']')) {
     s = s.slice(1, -1)
   }
-  const mappedMatch = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(s)
-  if (mappedMatch) {
-    s = mappedMatch[1]
+
+  const dottedMapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(s)
+  if (dottedMapped) {
+    s = dottedMapped[1]
+  } else if (net.isIPv6(s)) {
+    const hexMapped = hexMappedIpv4ToDotted(s)
+    if (hexMapped) {
+      s = hexMapped
+    }
   }
 
   const version = net.isIP(s)
   if (version !== 4 && version !== 6) return null
   return { ip: version === 6 ? s.toLowerCase() : s, version }
+}
+
+/**
+ * Parse a single proxy header hop (`1.2.3.4`, `1.2.3.4:51234`, `[2001:db8::1]:443`, `::1`).
+ * Returns normalized `{ ip, version }` or `null` if malformed.
+ */
+export function parseProxyHop(raw) {
+  if (typeof raw !== 'string') return null
+  let s = raw.trim()
+  if (!s) return null
+
+  // [ipv6]:port or [ipv6]
+  const bracketed = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(s)
+  if (bracketed) {
+    if (bracketed[2]) {
+      const port = Number.parseInt(bracketed[2], 10)
+      if (port < 1 || port > 65535) return null
+    }
+    return normalizeIp(bracketed[1])
+  }
+
+  // ipv4:port (distinguish from IPv6 by having a single colon)
+  const firstColon = s.indexOf(':')
+  if (firstColon !== -1 && firstColon === s.lastIndexOf(':')) {
+    const host = s.slice(0, firstColon)
+    const portStr = s.slice(firstColon + 1)
+    if (!/^\d{1,5}$/.test(portStr)) return null
+    const port = Number.parseInt(portStr, 10)
+    if (port < 1 || port > 65535) return null
+    const norm = normalizeIp(host)
+    return norm?.version === 4 ? norm : null
+  }
+
+  return normalizeIp(s)
 }
 
 export function ipv4ToUint32(ip) {
@@ -33,7 +88,18 @@ export function ipv4ToUint32(ip) {
 }
 
 export function expandIpv6Segments(ip) {
-  const halves = ip.split('::')
+  if (net.isIPv6(ip) === false) return null
+  let normalizedInput = ip
+  const lastColon = ip.lastIndexOf(':')
+  const tail = lastColon !== -1 ? ip.slice(lastColon + 1) : ''
+  if (tail.includes('.') && net.isIPv4(tail)) {
+    const octets = tail.split('.').map(Number)
+    const hi = ((octets[0] << 8) | octets[1]).toString(16)
+    const lo = ((octets[2] << 8) | octets[3]).toString(16)
+    normalizedInput = `${ip.slice(0, lastColon)}:${hi}:${lo}`
+  }
+
+  const halves = normalizedInput.split('::')
   if (halves.length > 2) return null
   const left = halves[0] ? halves[0].split(':') : []
   const right = halves.length > 1 && halves[1] ? halves[1].split(':') : []
@@ -127,6 +193,8 @@ function isPrivateIpv4(ip) {
   if (b0 === 192 && b1 === 0 && (b2 === 0 || b2 === 2)) return true
   if (b0 === 192 && b1 === 168) return true
   if (b0 === 198 && (b1 === 18 || b1 === 19)) return true
+  if (b0 === 198 && b1 === 51 && b2 === 100) return true
+  if (b0 === 203 && b1 === 0 && b2 === 113) return true
   if (b0 >= 224) return true
   return false
 }
@@ -136,10 +204,28 @@ function isPrivateIpv6(ip) {
   if (!segs) return false
   const allZeroPrefix = segs.slice(0, 7).every(x => x === 0)
   if (allZeroPrefix && (segs[7] === 0 || segs[7] === 1)) return true
+  // fc00::/7 (Unique Local Address)
   if ((segs[0] & 0xfe00) === 0xfc00) return true
+  // fe80::/10 (Link-local)
   if ((segs[0] & 0xffc0) === 0xfe80) return true
+  // ff00::/8 (Multicast)
   if ((segs[0] & 0xff00) === 0xff00) return true
+  // 2001:db8::/32 (Documentation)
   if (segs[0] === 0x2001 && segs[1] === 0x0db8) return true
+  // 100::/64 (Discard-Only)
+  if (segs[0] === 0x0100 && segs[1] === 0 && segs[2] === 0 && segs[3] === 0) return true
+  // 64:ff9b::/96 (NAT64) -> check if embedded IPv4 is private/reserved
+  if (
+    segs[0] === 0x0064 &&
+    segs[1] === 0xff9b &&
+    segs[2] === 0 &&
+    segs[3] === 0 &&
+    segs[4] === 0 &&
+    segs[5] === 0
+  ) {
+    const embeddedV4 = `${(segs[6] >>> 8) & 0xff}.${segs[6] & 0xff}.${(segs[7] >>> 8) & 0xff}.${segs[7] & 0xff}`
+    return isPrivateIpv4(embeddedV4)
+  }
   return false
 }
 
@@ -150,42 +236,64 @@ export function isPrivateOrReservedIp(ip, version) {
 }
 
 /**
- * Extract client IP safely:
- * - When `trustedProxies` is non-empty, proxy headers are only honored if the direct socket
- *   address belongs to a trusted proxy CIDR, and X-Forwarded-For is walked right-to-left
- *   skipping trusted hops to resist header spoofing.
+ * Extract caller IP safely:
+ * - Proxy headers are ONLY inspected when `trustProxyHeaders` is true, `trustedProxies`
+ *   is non-empty, AND the direct socket address belongs to `trustedProxies`.
+ * - `CF-Connecting-IP` is only honored when `trustCfHeader` is explicitly enabled.
+ * - `X-Forwarded-For` is walked right-to-left skipping trusted hops and stops
+ *   immediately on any malformed hop instead of skipping over it.
  */
-export function extractClientIp(req, trustProxyHeaders = true, trustedProxies = []) {
+export function extractClientIp(
+  req,
+  trustProxyHeadersOrOpts = false,
+  trustedProxiesArg = [],
+  trustCfHeaderArg = false
+) {
+  let trustProxyHeaders = false
+  let trustedProxies = trustedProxiesArg
+  let trustCfHeader = trustCfHeaderArg
+
+  if (typeof trustProxyHeadersOrOpts === 'object' && trustProxyHeadersOrOpts !== null) {
+    trustProxyHeaders = Boolean(trustProxyHeadersOrOpts.trustProxyHeaders)
+    trustedProxies = trustProxyHeadersOrOpts.trustedProxies || []
+    trustCfHeader = Boolean(trustProxyHeadersOrOpts.trustCfHeader)
+  } else {
+    trustProxyHeaders = Boolean(trustProxyHeadersOrOpts)
+  }
+
   const socketIp = normalizeIp(String(req?.socket?.remoteAddress || ''))
   const cidrs = Array.isArray(trustedProxies) ? trustedProxies : parseCidrList(trustedProxies)
   const canTrustHeaders =
-    Boolean(trustProxyHeaders) &&
-    (cidrs.length === 0 || (socketIp !== null && isIpInCidrs(socketIp.ip, socketIp.version, cidrs)))
+    trustProxyHeaders &&
+    cidrs.length > 0 &&
+    socketIp !== null &&
+    isIpInCidrs(socketIp.ip, socketIp.version, cidrs)
 
   if (canTrustHeaders && req?.headers) {
-    const cfIp = normalizeIp(String(req.headers['cf-connecting-ip'] || ''))
-    if (cfIp) return cfIp
+    if (trustCfHeader) {
+      const cfIp = parseProxyHop(String(req.headers['cf-connecting-ip'] || ''))
+      if (cfIp) return cfIp
+    }
 
     const xff = String(req.headers['x-forwarded-for'] || '')
     if (xff) {
-      const parts = xff
-        .split(',')
-        .map(part => normalizeIp(part))
-        .filter(Boolean)
-
-      if (parts.length > 0) {
-        if (cidrs.length > 0) {
-          for (let i = parts.length - 1; i >= 0; i -= 1) {
-            if (!isIpInCidrs(parts[i].ip, parts[i].version, cidrs)) {
-              return parts[i]
-            }
-          }
+      const rawHops = xff.split(',')
+      let lastTrustedOrValid = null
+      for (let i = rawHops.length - 1; i >= 0; i -= 1) {
+        const parsed = parseProxyHop(rawHops[i])
+        if (!parsed) {
+          // Malformed hop detected: abort XFF traversal and use verified socket peer instead of untrusted left entries
+          return socketIp
         }
-        return parts[0]
+        if (!isIpInCidrs(parsed.ip, parsed.version, cidrs)) {
+          return parsed
+        }
+        lastTrustedOrValid = parsed
       }
+      if (lastTrustedOrValid) return lastTrustedOrValid
     }
 
-    const xReal = normalizeIp(String(req.headers['x-real-ip'] || ''))
+    const xReal = parseProxyHop(String(req.headers['x-real-ip'] || ''))
     if (xReal) return xReal
   }
 
@@ -238,12 +346,13 @@ export function parseRegionString(raw) {
 
   if (parts.length >= 5) {
     const last = cleanField(parts[4])
-    if (/^[A-Za-z]{2}$/.test(last)) {
+    const isV3Format = /^[A-Za-z]{2}$/.test(last) || last === ''
+    if (isV3Format) {
       country = cleanField(parts[0])
       province = cleanField(parts[1])
       city = cleanField(parts[2])
       isp = cleanField(parts[3])
-      countryCode = last.toUpperCase()
+      countryCode = /^[A-Za-z]{2}$/.test(last) ? last.toUpperCase() : ''
     } else {
       country = cleanField(parts[0])
       province = cleanField(parts[2])
@@ -271,21 +380,23 @@ export function parseRegionString(raw) {
   }
 }
 
-export function parseUserAgent(uaRaw) {
+export function parseUserAgent(uaRaw, lang = 'auto') {
   const ua = String(uaRaw || '')
+  const isEn = lang === 'en'
+
   const device = /ipad|macintosh.*mobile/i.test(ua)
     ? 'iPad'
     : /iphone|ipod/i.test(ua)
       ? 'iPhone'
       : /android/i.test(ua)
         ? /mobile/i.test(ua)
-          ? 'Android 手机'
-          : 'Android 平板'
+          ? isEn ? 'Android Phone' : 'Android 手机'
+          : isEn ? 'Android Tablet' : 'Android 平板'
         : /tablet/i.test(ua)
-          ? '平板电脑'
+          ? isEn ? 'Tablet' : '平板电脑'
           : /windows|macintosh|linux|x11/i.test(ua)
-            ? '桌面设备'
-            : '未知设备'
+            ? isEn ? 'Desktop' : '桌面设备'
+            : isEn ? 'Unknown Device' : '未知设备'
 
   const browser = /edg(?:e|a|ios)?\//i.test(ua)
     ? 'Edge'
@@ -297,7 +408,7 @@ export function parseUserAgent(uaRaw) {
           ? 'Chrome'
           : /safari\//i.test(ua)
             ? 'Safari'
-            : '未知浏览器'
+            : isEn ? 'Unknown Browser' : '未知浏览器'
 
   const os = /windows/i.test(ua)
     ? 'Windows'

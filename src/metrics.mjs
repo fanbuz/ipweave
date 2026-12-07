@@ -65,23 +65,26 @@ export class MetricsRegistry {
 
     const m = status?.metrics || {}
     lines.push(
-      '# HELP ipweave_lookups_total Total IP lookups by category.',
+      '# HELP ipweave_lookups_total Total IP lookup operations executed.',
       '# TYPE ipweave_lookups_total counter',
-      `ipweave_lookups_total{kind="all"} ${m.totalLookups || 0}`,
-      `ipweave_lookups_total{kind="ipv4"} ${m.ipv4Hits || 0}`,
-      `ipweave_lookups_total{kind="ipv6"} ${m.ipv6Hits || 0}`,
-      `ipweave_lookups_total{kind="private"} ${m.privateHits || 0}`,
-      `ipweave_lookups_total{kind="mmdb"} ${m.mmdbHits || 0}`,
-      `ipweave_lookups_total{kind="online_enriched"} ${m.onlineEnriched || 0}`,
+      `ipweave_lookups_total ${m.totalLookups || 0}`,
+      '# HELP ipweave_lookup_sources_total Lookup engine source hits (non-mutually-exclusive across pipeline stages).',
+      '# TYPE ipweave_lookup_sources_total counter',
+      `ipweave_lookup_sources_total{source="ipv4"} ${m.ipv4Hits || 0}`,
+      `ipweave_lookup_sources_total{source="ipv6"} ${m.ipv6Hits || 0}`,
+      `ipweave_lookup_sources_total{source="private"} ${m.privateHits || 0}`,
+      `ipweave_lookup_sources_total{source="mmdb"} ${m.mmdbHits || 0}`,
+      `ipweave_lookup_sources_total{source="online_enriched"} ${m.onlineEnriched || 0}`,
       '# HELP ipweave_xdb_reloads_total Successful hot reloads of xdb searchers.',
       '# TYPE ipweave_xdb_reloads_total counter',
       `ipweave_xdb_reloads_total ${m.xdbReloads || 0}`,
       '# HELP ipweave_cache_entries Current number of cached base lookups.',
       '# TYPE ipweave_cache_entries gauge',
       `ipweave_cache_entries ${status?.cache?.size || 0}`,
-      '# HELP ipweave_cache_hits_total Base cache hits and misses.',
+      '# HELP ipweave_cache_hits_total Base offline lookup cache hits.',
       '# TYPE ipweave_cache_hits_total counter',
       `ipweave_cache_hits_total ${status?.cache?.hits || 0}`,
+      '# HELP ipweave_cache_misses_total Base offline lookup cache misses.',
       '# TYPE ipweave_cache_misses_total counter',
       `ipweave_cache_misses_total ${status?.cache?.misses || 0}`
     )
@@ -92,11 +95,21 @@ export class MetricsRegistry {
         '# HELP ipweave_upstream_requests_total Online GeoIP upstream requests.',
         '# TYPE ipweave_upstream_requests_total counter',
         '# HELP ipweave_upstream_errors_total Online GeoIP upstream errors.',
-        '# TYPE ipweave_upstream_errors_total counter'
+        '# TYPE ipweave_upstream_errors_total counter',
+        '# HELP ipweave_upstream_cache_hits_total Online GeoIP upstream cache hits.',
+        '# TYPE ipweave_upstream_cache_hits_total counter',
+        '# HELP ipweave_upstream_cooldown_skips_total Online GeoIP calls skipped due to circuit-breaker cooldown.',
+        '# TYPE ipweave_upstream_cooldown_skips_total counter',
+        '# HELP ipweave_upstream_rate_limited_total Online GeoIP calls skipped due to upstream client pacing.',
+        '# TYPE ipweave_upstream_rate_limited_total counter'
       )
       for (const [id, p] of Object.entries(providers)) {
-        lines.push(`ipweave_upstream_requests_total{provider="${escapeLabel(id)}"} ${p.metrics?.requests || 0}`)
-        lines.push(`ipweave_upstream_errors_total{provider="${escapeLabel(id)}"} ${p.metrics?.errors || 0}`)
+        const provider = escapeLabel(id)
+        lines.push(`ipweave_upstream_requests_total{provider="${provider}"} ${p.metrics?.requests || 0}`)
+        lines.push(`ipweave_upstream_errors_total{provider="${provider}"} ${p.metrics?.errors || 0}`)
+        lines.push(`ipweave_upstream_cache_hits_total{provider="${provider}"} ${p.metrics?.hits || 0}`)
+        lines.push(`ipweave_upstream_cooldown_skips_total{provider="${provider}"} ${p.metrics?.cooldownSkips || 0}`)
+        lines.push(`ipweave_upstream_rate_limited_total{provider="${provider}"} ${p.metrics?.localRateLimited || 0}`)
       }
     }
 

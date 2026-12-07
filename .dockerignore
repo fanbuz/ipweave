@@ -8,6 +8,8 @@ node_modules
 test
 data/*.xdb
 data/*.xdb.tmp
+data/*.mmdb
+data/*.json
 data/*.meta.json
 *.md
 !README.md

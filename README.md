@@ -55,7 +55,7 @@ npm test
 npm start
 ```
 
-> **Note**: `.xdb` (~46 MB combined) and optional `.mmdb` binaries are excluded from Git. `Dockerfile` automatically downloads `.xdb` databases into the image, and startup downloads missing `.xdb` files when `XDB_UPDATE_ON_START_IF_MISSING=true`.
+> **Note**: `.xdb` (~46 MB combined) and optional `.mmdb` binaries are excluded from Git. `Dockerfile` automatically downloads `.xdb` databases into the image, and startup downloads missing `.xdb` files when `XDB_UPDATE_ON_START_IF_MISSING=true`. In default `ONLINE_MODE=auto`, non-CN or incomplete public IP lookups query external `api.ip.sb` / `ipwho.is` endpoints for ASN/city enrichment; set `ONLINE_MODE=off` (or `IPSB_MODE=off`) for strict zero-egress offline deployments.
 
 ---
 
@@ -69,7 +69,7 @@ GET /ip/v1/lookup?ip=8.8.8.8
 ```
 
 Query parameters:
-- `ip` (optional): IPv4, IPv6, or `::ffff:x.x.x.x`. When omitted, extracts caller IP via `CF-Connecting-IP` → `X-Forwarded-For` → `X-Real-IP` → socket address (restricted by `TRUSTED_PROXIES` when configured).
+- `ip` (optional): IPv4, IPv6, or `::ffff:x.x.x.x`. When omitted (or whitespace), extracts caller IP via configured proxy headers (only when `TRUST_PROXY_HEADERS=true` and socket IP matches `TRUSTED_PROXIES`; `CF-Connecting-IP` also requires `TRUST_CF_HEADER=true`) → socket address.
 - `provider` (optional): `auto` (default) | `ip2region` (offline `.xdb`) | `mmdb` | `cached` (reuse already-cached ASN/geo with zero external I/O) | `ipsb` | `ipwhois` | `enrich`.
 - `enrich` (optional): `1` / `true` behaves like `provider=ipsb`.
 - `lang` (optional): `auto` (default) | `zh` | `en`.
@@ -122,11 +122,12 @@ Duplicate IPs within a batch are deduplicated before hitting searchers/caches. A
 
 ### 3. Self Inspection, Playground & Spec
 
-- `GET /` — Built-in zero-dependency interactive GeoIP Playground
+- `GET /` — Built-in zero-dependency interactive GeoIP Playground (disable with `PLAYGROUND_ENABLED=false`)
 - `GET /ip/v1/self` — Caller GeoIP + parsed `User-Agent` (`device`, `browser`, `os`, `timestamp`)
 - `GET /openapi.json` — OpenAPI 3.1.0 specification
-- `GET /healthz` (`GET /ip/healthz`) — Subsystem status JSON
-- `GET /metrics` — Prometheus / OpenMetrics exposition endpoint
+- `GET /healthz` (`GET /ip/healthz`) — Process liveness & subsystem status JSON
+- `GET /readyz` (`GET /ip/readyz`) — Readiness check (`200` when `.xdb` or `.mmdb` is loaded, `503` otherwise; used by Docker `HEALTHCHECK`)
+- `GET /metrics` — Prometheus / OpenMetrics exposition endpoint (optionally gated by `METRICS_TOKEN`)
 - `POST /ip/v1/admin/sync` — Manual `.xdb` sync + hot reload (active only when `ADMIN_TOKEN` is set)
 
 ---
@@ -138,26 +139,32 @@ See [`.env.example`](.env.example) for the complete list. Key environment variab
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `18081` | Listening port |
+| `PLAYGROUND_ENABLED` | `true` | Serve built-in `/` Web Playground (`false` returns `404`) |
 | `DEFAULT_LANG` | `auto` | Default output normalization (`auto` \| `zh` \| `en`) |
 | `XDB_CACHE_POLICY` | `content` | `content` (~48 MB RAM, fastest) / `vectorIndex` / `file` |
 | `XDB_AUTO_UPDATE` | `true` | Enable periodic background `.xdb` updates & hot reload |
 | `XDB_UPDATE_INTERVAL_HOURS` | `168` | Update check interval in hours (default 7 days) |
+| `XDB_MAX_MB` | `128` | Max allowed `.xdb` download payload size per target (MiB) |
 | `XDB_V4_URL` / `XDB_V6_URL` | Official GitHub Raw | Comma-separated fallback mirror URLs supported |
 | `MMDB_CITY_PATH` / `MMDB_ASN_PATH` | `./data/GeoLite2-*.mmdb` | Optional offline MMDB databases |
 | `RISK_CIDR_PATH` | `./data/risk-cidrs.json` | Optional custom `{ tor, hosting, crawler, anycast }` CIDR JSON |
 | `ONLINE_MODE` (`IPSB_MODE`) | `auto` | `auto` \| `enrich` \| `fallback` \| `off` |
 | `ONLINE_PROVIDERS` | `ipsb,ipwhois` | Ordered online enrichment failover chain |
-| `TRUST_PROXY_HEADERS` | `true` | Enable parsing proxy client IP headers |
-| `TRUSTED_PROXIES` | empty | Optional comma-separated trusted proxy CIDRs (anti-spoofing) |
-| `RATE_LIMIT_RPM` | `0` | Inbound per-client requests/minute limit (`0` disables) |
+| `TRUST_PROXY_HEADERS` | `false` | Enable parsing proxy headers (fail-closed without `TRUSTED_PROXIES`) |
+| `TRUSTED_PROXIES` | empty | Comma-separated trusted proxy CIDRs required when `TRUST_PROXY_HEADERS=true` |
+| `TRUST_CF_HEADER` | `false` | Trust `CF-Connecting-IP` from trusted proxies (Cloudflare-fronted setups only) |
+| `RATE_LIMIT_RPM` | `0` | Inbound per-client requests/minute limit (`0` disables; batch charged by unique valid IPs) |
+| `RATE_LIMIT_MAX_BUCKETS` | `10000` | LRU cap for per-client rate-limit buckets |
 | `API_KEY` | empty | Optional comma-separated keys (`Authorization: Bearer` or `X-API-Key`) |
 | `ADMIN_TOKEN` | empty | Optional token enabling `POST /ip/v1/admin/sync` |
+| `METRICS_TOKEN` | empty | Optional token protecting `/metrics` (`Authorization: Bearer` or `X-Metrics-Token`) |
 
 ---
 
 ## Acknowledgments & Data Sources
 
 - Offline database & bindings powered by [`lionsoul2014/ip2region`](https://github.com/lionsoul2014/ip2region) (`ip2region.js`, ISC license) and optional MaxMind MMDB reading via [`maxmind`](https://www.npmjs.com/package/maxmind) (MIT).
+- If mounting third-party MMDB datasets such as MaxMind GeoLite2 ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)) or DB-IP Lite ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), comply with their respective attribution and licensing terms.
 - Live ASN, timezone, and anycast enrichment powered optionally by [`api.ip.sb`](https://ip.sb/api/) (100 req/min, 5 req/s per egress IP) and [`ipwho.is`](https://ipwho.is/) (10,000 req/month free tier).
 
 ## License
