@@ -27,14 +27,95 @@ export function normalizeIp(raw) {
   return { ip: version === 6 ? s.toLowerCase() : s, version }
 }
 
-function ipv4ToUint32(ip) {
+export function ipv4ToUint32(ip) {
   const parts = ip.split('.').map(Number)
   return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0
 }
 
+export function expandIpv6Segments(ip) {
+  const halves = ip.split('::')
+  if (halves.length > 2) return null
+  const left = halves[0] ? halves[0].split(':') : []
+  const right = halves.length > 1 && halves[1] ? halves[1].split(':') : []
+  const missing = 8 - (left.length + right.length)
+  if (missing < 0) return null
+  const zeros = missing > 0 ? Array(missing).fill('0') : []
+  const segs = [...left, ...zeros, ...right].map(h => Number.parseInt(h || '0', 16))
+  if (segs.length !== 8 || segs.some(Number.isNaN)) return null
+  return segs
+}
+
+export function ipv6ToBigInt(ip) {
+  const segs = expandIpv6Segments(ip)
+  if (!segs) return null
+  let value = 0n
+  for (const seg of segs) {
+    value = (value << 16n) | BigInt(seg)
+  }
+  return value
+}
+
+export function parseCidr(raw) {
+  const text = String(raw || '').trim()
+  if (!text) return null
+  const slashIdx = text.indexOf('/')
+  const ipPart = slashIdx === -1 ? text : text.slice(0, slashIdx)
+  const norm = normalizeIp(ipPart)
+  if (!norm) return null
+
+  const maxBits = norm.version === 4 ? 32 : 128
+  const prefix = slashIdx === -1 ? maxBits : Number.parseInt(text.slice(slashIdx + 1), 10)
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxBits) return null
+
+  if (norm.version === 4) {
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
+    return {
+      version: 4,
+      network: (ipv4ToUint32(norm.ip) & mask) >>> 0,
+      mask,
+    }
+  }
+
+  const addr = ipv6ToBigInt(norm.ip)
+  const shift = BigInt(128 - prefix)
+  const allOnes = (1n << 128n) - 1n
+  const mask = prefix === 0 ? 0n : (allOnes << shift) & allOnes
+  return {
+    version: 6,
+    network: addr & mask,
+    mask,
+  }
+}
+
+export function parseCidrList(entries) {
+  const list = Array.isArray(entries) ? entries : String(entries || '').split(',')
+  const parsed = []
+  for (const entry of list) {
+    const cidr = parseCidr(entry)
+    if (cidr) parsed.push(cidr)
+  }
+  return parsed
+}
+
+export function isIpInCidrs(ip, version, cidrs) {
+  if (!cidrs || cidrs.length === 0) return false
+  if (version === 4) {
+    const num = ipv4ToUint32(ip)
+    for (const c of cidrs) {
+      if (c.version === 4 && ((num & c.mask) >>> 0) === c.network) return true
+    }
+    return false
+  }
+  const big = ipv6ToBigInt(ip)
+  if (big === null) return false
+  for (const c of cidrs) {
+    if (c.version === 6 && (big & c.mask) === c.network) return true
+  }
+  return false
+}
+
 function isPrivateIpv4(ip) {
   const n = ipv4ToUint32(ip)
-  // RFC1918, loopback, link-local, CGNAT, documentation & multicast/reserved blocks
   const b0 = (n >>> 24) & 0xff
   const b1 = (n >>> 16) & 0xff
   const b2 = (n >>> 8) & 0xff
@@ -50,18 +131,9 @@ function isPrivateIpv4(ip) {
   return false
 }
 
-function expandIpv6(ip) {
-  const halves = ip.split('::')
-  const left = halves[0] ? halves[0].split(':') : []
-  const right = halves.length > 1 && halves[1] ? halves[1].split(':') : []
-  const missing = 8 - (left.length + right.length)
-  const zeros = missing > 0 ? Array(missing).fill('0') : []
-  return [...left, ...zeros, ...right].map(h => Number.parseInt(h || '0', 16))
-}
-
 function isPrivateIpv6(ip) {
-  const segs = expandIpv6(ip)
-  if (segs.length !== 8 || segs.some(Number.isNaN)) return false
+  const segs = expandIpv6Segments(ip)
+  if (!segs) return false
   const allZeroPrefix = segs.slice(0, 7).every(x => x === 0)
   if (allZeroPrefix && (segs[7] === 0 || segs[7] === 1)) return true
   if ((segs[0] & 0xfe00) === 0xfc00) return true
@@ -77,16 +149,39 @@ export function isPrivateOrReservedIp(ip, version) {
   return false
 }
 
-export function extractClientIp(req, trustProxyHeaders = true) {
-  if (trustProxyHeaders && req?.headers) {
+/**
+ * Extract client IP safely:
+ * - When `trustedProxies` is non-empty, proxy headers are only honored if the direct socket
+ *   address belongs to a trusted proxy CIDR, and X-Forwarded-For is walked right-to-left
+ *   skipping trusted hops to resist header spoofing.
+ */
+export function extractClientIp(req, trustProxyHeaders = true, trustedProxies = []) {
+  const socketIp = normalizeIp(String(req?.socket?.remoteAddress || ''))
+  const cidrs = Array.isArray(trustedProxies) ? trustedProxies : parseCidrList(trustedProxies)
+  const canTrustHeaders =
+    Boolean(trustProxyHeaders) &&
+    (cidrs.length === 0 || (socketIp !== null && isIpInCidrs(socketIp.ip, socketIp.version, cidrs)))
+
+  if (canTrustHeaders && req?.headers) {
     const cfIp = normalizeIp(String(req.headers['cf-connecting-ip'] || ''))
     if (cfIp) return cfIp
 
     const xff = String(req.headers['x-forwarded-for'] || '')
     if (xff) {
-      for (const part of xff.split(',')) {
-        const parsed = normalizeIp(part)
-        if (parsed) return parsed
+      const parts = xff
+        .split(',')
+        .map(part => normalizeIp(part))
+        .filter(Boolean)
+
+      if (parts.length > 0) {
+        if (cidrs.length > 0) {
+          for (let i = parts.length - 1; i >= 0; i -= 1) {
+            if (!isIpInCidrs(parts[i].ip, parts[i].version, cidrs)) {
+              return parts[i]
+            }
+          }
+        }
+        return parts[0]
       }
     }
 
@@ -94,7 +189,7 @@ export function extractClientIp(req, trustProxyHeaders = true) {
     if (xReal) return xReal
   }
 
-  return normalizeIp(String(req?.socket?.remoteAddress || ''))
+  return socketIp
 }
 
 function cleanField(val) {
@@ -102,7 +197,7 @@ function cleanField(val) {
   return !s || s === '0' ? '' : s
 }
 
-export function formatRegionSummary({ country, province, city, isp }) {
+export function formatRegionSummary({ country, province, city, isp, unknownLabel = '未知地区' }) {
   const locParts = []
   for (const item of [country, province, city]) {
     if (item && !locParts.includes(item)) {
@@ -111,7 +206,7 @@ export function formatRegionSummary({ country, province, city, isp }) {
   }
   const location = locParts.join(' · ')
   const geoText = locParts.join(' ')
-  const summary = isp ? `${geoText || '未知地区'} (${isp})` : (geoText || '未知地区')
+  const summary = isp ? `${geoText || unknownLabel} (${isp})` : (geoText || unknownLabel)
   return { location, summary }
 }
 

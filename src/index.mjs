@@ -1,13 +1,17 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadConfig } from './config.mjs'
 import { RegionCache } from './cache.mjs'
-import { IpSbClient } from './ipsb-client.mjs'
+import { MmdbProvider } from './mmdb-provider.mjs'
+import { NetworkClassifier } from './network-classifier.mjs'
+import { createDefaultOnlineEnricher } from './online-providers.mjs'
 import { RegionService } from './region-service.mjs'
 import { createIpRegionServer } from './server.mjs'
 import { XdbUpdater } from './xdb-updater.mjs'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'))
 const config = loadConfig(rootDir)
 
 const xdbUpdater = new XdbUpdater({ config })
@@ -21,19 +25,18 @@ const cache = new RegionCache({
   maxEntries: config.cacheMaxEntries,
   ttlMs: config.cacheTtlMs,
 })
-const ipSbClient = new IpSbClient({
-  enabled: config.ipsbEnabled,
-  baseUrl: config.ipsbBaseUrl,
-  timeoutMs: config.ipsbTimeoutMs,
-  userAgent: config.ipsbUserAgent,
-  cacheMaxEntries: config.ipsbCacheMaxEntries,
-  cacheTtlMs: config.ipsbCacheTtlMs,
-  cooldownMs: config.ipsbCooldownMs,
-})
-const regionService = new RegionService({ config, cache, ipSbClient })
+const onlineEnricher = createDefaultOnlineEnricher(config)
+const mmdbProvider = new MmdbProvider({ cityPath: config.mmdbCityPath, asnPath: config.mmdbAsnPath })
+const classifier = new NetworkClassifier({ riskCidrPath: config.riskCidrPath })
+const regionService = new RegionService({ config, cache, onlineEnricher, mmdbProvider, classifier })
 xdbUpdater.attachRegionService(regionService)
 
-const server = createIpRegionServer({ config, regionService, xdbUpdater })
+const server = createIpRegionServer({
+  config,
+  regionService,
+  xdbUpdater,
+  version: pkg.version || '1.1.0',
+})
 
 server.listen(config.port, config.host, () => {
   const status = regionService.getStatus()
@@ -41,11 +44,14 @@ server.listen(config.port, config.host, () => {
     JSON.stringify({
       level: 'info',
       event: 'server_started',
+      version: pkg.version,
       host: config.host,
       port: config.port,
       cachePolicy: status.cachePolicy,
       ipv4Loaded: status.ipv4Loaded,
       ipv6Loaded: status.ipv6Loaded,
+      mmdbLoaded: mmdbProvider.enabled,
+      onlineProviders: status.onlineProviders,
       ipsbMode: status.ipsbMode,
       xdbAutoUpdate: config.xdbAutoUpdate,
     })

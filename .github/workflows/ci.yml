@@ -50,5 +50,8 @@ jobs:
             fi
             sleep 1
           done
+          curl -fsS http://127.0.0.1:18081/ | grep -q 'ipweave'
+          curl -fsS http://127.0.0.1:18081/openapi.json | grep -q '"3.1.0"'
+          curl -fsS http://127.0.0.1:18081/metrics | grep -q 'ipweave_lookups_total'
           curl -fsS 'http://127.0.0.1:18081/ip/v1/lookup?ip=223.5.5.5' | grep -q '"CN"'
           curl -fsS 'http://127.0.0.1:18081/ip/v1/lookup?ip=2001:4860:4860::8888' | grep -q '"US"'

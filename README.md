@@ -6,15 +6,16 @@
 [![Docker](https://github.com/fanbuz/ipweave/actions/workflows/docker.yml/badge.svg)](https://github.com/fanbuz/ipweave/actions/workflows/docker.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Microsecond GeoIP gateway weaving offline [`ip2region`](https://github.com/lionsoul2014/ip2region) (`IPv4 + IPv6`) with live [`ip.sb`](https://ip.sb/api/) ASN & timezone enrichment and zero-downtime hot reload.
+Microsecond GeoIP gateway weaving offline [`ip2region`](https://github.com/lionsoul2014/ip2region) (`IPv4 + IPv6`) and optional [`GeoLite2 / DB-IP`](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data) `.mmdb` databases with live multi-provider ASN enrichment ([`ip.sb`](https://ip.sb/api/) → [`ipwho.is`](https://ipwho.is/)), risk/network classification, Prometheus metrics, and zero-downtime hot reload.
 
 ## Why ipweave?
 
-- **Hybrid Dual-Engine Architecture**: Offline `ip2region` v3 (`content` full in-memory mode, microsecond latency) handles domestic lookups and high-volume batches with zero external quota usage, while `api.ip.sb/geoip` automatically enriches overseas/anycast IPs and missing fields with `asn`, `asnOrganization`, `timezone`, and coordinates.
-- **Anycast & Cross-Region Consistency**: Keeps authoritative Chinese hierarchy for CN lookups without English overwrites, and adopts `ip.sb`'s cohesive geo tuple when outside CN or when BGP anycast differs from stale WHOIS records.
-- **Self-Healing Rate & Circuit Protection**: Built-in 24h cache, single-flight request coalescing, sliding-window pacing (`<4 req/s`, `<80 req/min`), and `429/403` cooldown circuit breaker that silently degrades back to offline `ip2region`.
-- **Zero-Downtime `.xdb` Hot Reload**: Conditional HTTP checks (`ETag` / `Last-Modified`), multi-mirror fallback URLs, SHA-256 + `verifyFromFile()` header verification, atomic rename, and live in-memory searcher swap without restarting the container.
-- **Production Guardrails**: RFC1918/reserved-IP interception, optional constant-time `API_KEY` authentication, `ADMIN_TOKEN`-gated manual sync, and tiny Alpine container footprint.
+- **Pluggable Multi-Upstream Pipeline**: Offline `ip2region` v3 (`content` full in-memory mode) handles domestic lookups in microseconds with zero external quota usage, optionally enriched by local `.mmdb` (`GeoLite2-City` / `GeoLite2-ASN`) and an ordered online failover chain (`api.ip.sb` → `ipwho.is`).
+- **Anycast & Cross-Region Consistency**: Preserves authoritative Chinese province/city hierarchy inside CN without English overwrites, and adopts cohesive upstream geo tuples outside CN or when BGP anycast differs from stale WHOIS entries.
+- **Network Type & Risk Intelligence**: Built-in offline classifier exposes `usageType` (`hosting` / `isp` / `business` / `crawler` / `tor` / `reserved` / `unknown`), `isHosting`, `isAnycast`, `isTor`, and `isCrawler` (extensible via `RISK_CIDR_PATH`).
+- **Gateway Security & Traffic Control**: Supports `TRUSTED_PROXIES` CIDR verification with right-to-left `X-Forwarded-For` parsing, inbound per-client `RATE_LIMIT_RPM`, constant-time `API_KEY` auth, and `ADMIN_TOKEN`-gated hot reload.
+- **Zero-Downtime `.xdb` Hot Reload**: Conditional HTTP checks (`ETag` / `Last-Modified`), multi-mirror URLs, SHA-256 + `verifyFromFile()`, atomic rename, and live searcher + MMDB + risk-rule reload.
+- **Observability & Developer UX**: Prometheus `/metrics`, OpenAPI 3.1.0 `/openapi.json`, embedded `/` Web Playground, batch IP deduplication + `fields` projection, and `lang=zh|en|auto` output localization.
 
 ---
 
@@ -24,7 +25,7 @@ Microsecond GeoIP gateway weaving offline [`ip2region`](https://github.com/lions
 
 Hand this repository to your coding agent (Claude Code, Codex, etc.) and paste:
 
-> Read `https://github.com/fanbuz/ipweave` and `AGENTS.md`, deploy `ipweave` on my server via Docker (port `18081`, persistent `ipweave-data` volume), verify `/healthz` and IPv4/IPv6/batch endpoints, and send back the access URL and test output.
+> Read `https://github.com/fanbuz/ipweave` and `AGENTS.md`, deploy `ipweave` on my server via Docker (port `18081`, persistent `ipweave-data` volume), verify `/healthz`, `/metrics`, and IPv4/IPv6/batch endpoints, and send back the access URL and test output.
 
 ### Docker Compose (Recommended)
 
@@ -54,7 +55,7 @@ npm test
 npm start
 ```
 
-> **Note**: `.xdb` binaries (~46 MB combined) are excluded from Git and automatically downloaded into Docker images or on first startup when `XDB_UPDATE_ON_START_IF_MISSING=true`.
+> **Note**: `.xdb` (~46 MB combined) and optional `.mmdb` binaries are excluded from Git. `Dockerfile` automatically downloads `.xdb` databases into the image, and startup downloads missing `.xdb` files when `XDB_UPDATE_ON_START_IF_MISSING=true`.
 
 ---
 
@@ -63,14 +64,16 @@ npm start
 ### 1. Single IP Lookup
 
 ```http
-GET /ip/v1/lookup?ip=223.5.5.5
-# Compatibility alias: GET /ip/v1/region?ip=223.5.5.5
+GET /ip/v1/lookup?ip=8.8.8.8
+# Compatibility alias: GET /ip/v1/region?ip=8.8.8.8
 ```
 
 Query parameters:
-- `ip` (optional): IPv4, IPv6, or `::ffff:x.x.x.x`. If omitted, extracts client IP from `CF-Connecting-IP` → `X-Forwarded-For` → `X-Real-IP` → socket address.
-- `provider` (optional): `auto` (default) | `ip2region` (force offline only) | `ipsb` (force live enrichment).
+- `ip` (optional): IPv4, IPv6, or `::ffff:x.x.x.x`. When omitted, extracts caller IP via `CF-Connecting-IP` → `X-Forwarded-For` → `X-Real-IP` → socket address (restricted by `TRUSTED_PROXIES` when configured).
+- `provider` (optional): `auto` (default) | `ip2region` (offline `.xdb`) | `mmdb` | `cached` (reuse already-cached ASN/geo with zero external I/O) | `ipsb` | `ipwhois` | `enrich`.
 - `enrich` (optional): `1` / `true` behaves like `provider=ipsb`.
+- `lang` (optional): `auto` (default) | `zh` | `en`.
+- `fields` (optional): comma-separated field filter, e.g. `fields=ip,countryCode,location,asn,usageType`.
 
 Example response (`HTTP 200`):
 
@@ -96,43 +99,35 @@ Example response (`HTTP 200`):
     "timezone": "America/Chicago",
     "latitude": 37.751,
     "longitude": -97.822,
+    "usageType": "hosting",
+    "isHosting": true,
+    "isAnycast": true,
+    "isTor": false,
+    "isCrawler": false,
     "source": "ip2region-v4+ip.sb"
   }
 }
 ```
 
-### 2. Batch Lookup (Offline Fast Path)
+### 2. Batch Lookup (Deduplicated)
 
 ```http
-POST /ip/v1/batch
+POST /ip/v1/batch?lang=zh&fields=ip,countryCode,location,isp
 Content-Type: application/json
 
-{"ips": ["223.5.5.5", "2001:4860:4860::8888", "10.0.0.1"]}
+{"ips": ["223.5.5.5", "223.5.5.5", "2001:4860:4860::8888", "10.0.0.1"]}
 ```
 
-Also accepts `GET /ip/v1/batch?ips=223.5.5.5,10.0.0.1`. Default limit: `100` IPs per request (`BATCH_MAX_SIZE`).
+Duplicate IPs within a batch are deduplicated before hitting searchers/caches. Also accepts `GET /ip/v1/batch?ips=...` and optional `provider` (`ip2region` default, or `cached` to reuse cached ASN metadata with zero outbound calls).
 
-### 3. Self Inspection (Client GeoIP + User-Agent)
+### 3. Self Inspection, Playground & Spec
 
-```http
-GET /ip/v1/self
-```
-
-Returns GeoIP fields alongside parsed `device`, `browser`, `os`, and ISO `timestamp`.
-
-### 4. Health & Admin Hot Sync
-
-```http
-GET /healthz
-# Alias: GET /ip/healthz
-```
-
-Optional manual database sync & hot reload (only active when `ADMIN_TOKEN` is configured):
-
-```http
-POST /ip/v1/admin/sync
-Authorization: Bearer <ADMIN_TOKEN>
-```
+- `GET /` — Built-in zero-dependency interactive GeoIP Playground
+- `GET /ip/v1/self` — Caller GeoIP + parsed `User-Agent` (`device`, `browser`, `os`, `timestamp`)
+- `GET /openapi.json` — OpenAPI 3.1.0 specification
+- `GET /healthz` (`GET /ip/healthz`) — Subsystem status JSON
+- `GET /metrics` — Prometheus / OpenMetrics exposition endpoint
+- `POST /ip/v1/admin/sync` — Manual `.xdb` sync + hot reload (active only when `ADMIN_TOKEN` is set)
 
 ---
 
@@ -143,25 +138,27 @@ See [`.env.example`](.env.example) for the complete list. Key environment variab
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `18081` | Listening port |
+| `DEFAULT_LANG` | `auto` | Default output normalization (`auto` \| `zh` \| `en`) |
 | `XDB_CACHE_POLICY` | `content` | `content` (~48 MB RAM, fastest) / `vectorIndex` / `file` |
 | `XDB_AUTO_UPDATE` | `true` | Enable periodic background `.xdb` updates & hot reload |
 | `XDB_UPDATE_INTERVAL_HOURS` | `168` | Update check interval in hours (default 7 days) |
 | `XDB_V4_URL` / `XDB_V6_URL` | Official GitHub Raw | Comma-separated fallback mirror URLs supported |
-| `IPSB_ENABLED` | `true` | Enable `api.ip.sb/geoip` integration |
-| `IPSB_MODE` | `auto` | `auto` (overseas/incomplete) \| `enrich` \| `fallback` \| `off` |
-| `IPSB_CACHE_TTL_SECONDS` | `86400` | Cache duration for `ip.sb` enrichment (24h) |
+| `MMDB_CITY_PATH` / `MMDB_ASN_PATH` | `./data/GeoLite2-*.mmdb` | Optional offline MMDB databases |
+| `RISK_CIDR_PATH` | `./data/risk-cidrs.json` | Optional custom `{ tor, hosting, crawler, anycast }` CIDR JSON |
+| `ONLINE_MODE` (`IPSB_MODE`) | `auto` | `auto` \| `enrich` \| `fallback` \| `off` |
+| `ONLINE_PROVIDERS` | `ipsb,ipwhois` | Ordered online enrichment failover chain |
+| `TRUST_PROXY_HEADERS` | `true` | Enable parsing proxy client IP headers |
+| `TRUSTED_PROXIES` | empty | Optional comma-separated trusted proxy CIDRs (anti-spoofing) |
+| `RATE_LIMIT_RPM` | `0` | Inbound per-client requests/minute limit (`0` disables) |
 | `API_KEY` | empty | Optional comma-separated keys (`Authorization: Bearer` or `X-API-Key`) |
 | `ADMIN_TOKEN` | empty | Optional token enabling `POST /ip/v1/admin/sync` |
-| `TRUST_PROXY_HEADERS` | `true` | Trust `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` |
-
-> **Deploy behind HTTPS**: If called directly from browser JavaScript on HTTPS sites, proxy `/ip/` through your reverse proxy (e.g., Nginx/Caddy) to avoid mixed-content blocking and expose clean client headers.
 
 ---
 
 ## Acknowledgments & Data Sources
 
-- Offline database & bindings powered by [`lionsoul2014/ip2region`](https://github.com/lionsoul2014/ip2region) (`ip2region.js`, ISC license).
-- Live ASN, timezone, and anycast enrichment powered optionally by [`api.ip.sb`](https://ip.sb/api/) (public tier rate limit: 100 req/min, 5 req/s per egress IP; please keep caching enabled when self-hosting).
+- Offline database & bindings powered by [`lionsoul2014/ip2region`](https://github.com/lionsoul2014/ip2region) (`ip2region.js`, ISC license) and optional MaxMind MMDB reading via [`maxmind`](https://www.npmjs.com/package/maxmind) (MIT).
+- Live ASN, timezone, and anycast enrichment powered optionally by [`api.ip.sb`](https://ip.sb/api/) (100 req/min, 5 req/s per egress IP) and [`ipwho.is`](https://ipwho.is/) (10,000 req/month free tier).
 
 ## License
 

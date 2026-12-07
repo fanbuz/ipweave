@@ -1,6 +1,10 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
 import { extractClientIp, parseUserAgent } from './ip-utils.mjs'
+import { MetricsRegistry } from './metrics.mjs'
+import { buildOpenApiSpec } from './openapi.mjs'
+import { PLAYGROUND_HTML } from './playground.mjs'
+import { InboundRateLimiter } from './rate-limiter.mjs'
 
 function resolveCorsOrigin(requestOrigin, allowedOrigins) {
   if (allowedOrigins === '*') return '*'
@@ -17,6 +21,16 @@ function sendJson(res, status, body, extraHeaders = {}) {
     ...extraHeaders,
   })
   res.end(payload)
+}
+
+function sendText(res, status, contentType, text, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': contentType,
+    'Content-Length': Buffer.byteLength(text),
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  })
+  res.end(text)
 }
 
 function readJsonBody(req, maxBytes = 65536) {
@@ -48,13 +62,22 @@ function readJsonBody(req, maxBytes = 65536) {
   })
 }
 
-function resolveLookupProvider(searchParams) {
+function resolveLookupOptions(searchParams) {
   const enrichRaw = String(searchParams.get('enrich') || '').trim().toLowerCase()
-  if (enrichRaw === '1' || enrichRaw === 'true' || enrichRaw === 'yes') {
-    return 'ipsb'
-  }
   const providerRaw = String(searchParams.get('provider') || '').trim().toLowerCase()
-  return providerRaw || undefined
+  const provider =
+    enrichRaw === '1' || enrichRaw === 'true' || enrichRaw === 'yes'
+      ? 'ipsb'
+      : providerRaw || undefined
+  const lang = String(searchParams.get('lang') || '').trim() || undefined
+  const fieldsRaw = String(searchParams.get('fields') || '').trim()
+  const fields = fieldsRaw
+    ? fieldsRaw
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
+    : undefined
+  return { provider, lang, fields }
 }
 
 function extractBearerOrHeaderToken(req, headerName) {
@@ -78,8 +101,21 @@ function constantTimeMatchesAny(candidate, expectedList) {
   return matched
 }
 
-export function createIpRegionServer({ config, regionService, xdbUpdater = null, startedAt = Date.now() }) {
+export function createIpRegionServer({
+  config,
+  regionService,
+  xdbUpdater = null,
+  rateLimiter = null,
+  metricsRegistry = null,
+  version = '1.1.0',
+  startedAt = Date.now(),
+}) {
   const apiKeys = Array.isArray(config.apiKeys) ? config.apiKeys : []
+  const limiter = rateLimiter || new InboundRateLimiter({ rpm: config.rateLimitRpm || 0 })
+  const metrics = metricsRegistry || new MetricsRegistry()
+  const openApiDoc = buildOpenApiSpec({ version })
+
+  const getClientIp = req => extractClientIp(req, config.trustProxyHeaders, config.trustedProxies)
 
   const requireApiKey = (req, res, corsHeaders) => {
     if (apiKeys.length === 0) return true
@@ -94,7 +130,39 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
     return false
   }
 
+  const enforceRateLimit = (req, res, corsHeaders) => {
+    if (!limiter.enabled) return {}
+    const token = extractBearerOrHeaderToken(req, 'x-api-key')
+    const client = getClientIp(req)
+    const bucketKey = token ? `key:${crypto.createHash('sha256').update(token).digest('hex').slice(0, 16)}` : `ip:${client?.ip || 'unknown'}`
+    const verdict = limiter.consume(bucketKey)
+    const rateHeaders = {
+      'X-RateLimit-Limit': String(verdict.limit),
+      'X-RateLimit-Remaining': String(verdict.remaining),
+      'X-RateLimit-Reset': String(verdict.resetSeconds),
+    }
+    if (!verdict.allowed) {
+      metrics.incRateLimited()
+      sendJson(
+        res,
+        429,
+        { code: 429, success: false, errorCode: 'RATE_LIMIT_EXCEEDED', message: 'Too many requests' },
+        { ...corsHeaders, ...rateHeaders, 'Retry-After': String(verdict.resetSeconds), 'Cache-Control': 'no-store' }
+      )
+      return null
+    }
+    return rateHeaders
+  }
+
   return http.createServer(async (req, res) => {
+    const startNs = process.hrtime.bigint()
+    let metricRoute = 'other'
+
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6
+      metrics.observeHttpRequest(metricRoute, res.statusCode || 0, durationMs)
+    })
+
     const method = req.method || 'GET'
     const origin = req.headers.origin || ''
     const corsOrigin = resolveCorsOrigin(origin, config.allowedOrigins)
@@ -108,6 +176,7 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
       : {}
 
     if (method === 'OPTIONS') {
+      metricRoute = 'options'
       res.writeHead(204, { ...corsHeaders, 'Access-Control-Max-Age': '86400' })
       res.end()
       return
@@ -117,13 +186,49 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
     try {
       url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
     } catch {
+      metricRoute = 'bad_url'
       sendJson(res, 400, { code: 400, success: false, message: 'Invalid URL' }, corsHeaders)
       return
     }
 
     const pathname = url.pathname.replace(/\/+$/, '') || '/'
 
+    if (pathname === '/') {
+      metricRoute = '/'
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { code: 405, success: false, message: 'Method Not Allowed' }, corsHeaders)
+        return
+      }
+      sendText(res, 200, 'text/html; charset=utf-8', PLAYGROUND_HTML, { 'Cache-Control': 'no-store' })
+      return
+    }
+
+    if (pathname === '/openapi.json') {
+      metricRoute = '/openapi.json'
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { code: 405, success: false, message: 'Method Not Allowed' }, corsHeaders)
+        return
+      }
+      sendJson(res, 200, openApiDoc, { ...corsHeaders, 'Cache-Control': 'public, max-age=3600' })
+      return
+    }
+
+    if (pathname === '/metrics') {
+      metricRoute = '/metrics'
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { code: 405, success: false, message: 'Method Not Allowed' }, corsHeaders)
+        return
+      }
+      const text = metrics.renderPrometheus({
+        status: regionService.getStatus(),
+        uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+      })
+      sendText(res, 200, 'text/plain; version=0.0.4; charset=utf-8', text, { 'Cache-Control': 'no-store' })
+      return
+    }
+
     if (pathname === '/healthz' || pathname === '/ip/healthz') {
+      metricRoute = '/healthz'
       if (method !== 'GET' && method !== 'HEAD') {
         sendJson(res, 405, { code: 405, success: false, message: 'Method Not Allowed' }, corsHeaders)
         return
@@ -135,6 +240,7 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
         {
           status: 'ok',
           service: 'ipweave',
+          version,
           uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
           ...st,
           updater: xdbUpdater ? xdbUpdater.getStatus() : null,
@@ -145,6 +251,7 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
     }
 
     if (pathname === '/ip/v1/admin/sync') {
+      metricRoute = '/ip/v1/admin/sync'
       if (method !== 'POST') {
         sendJson(res, 405, { code: 405, success: false, message: 'Method Not Allowed' }, corsHeaders)
         return
@@ -193,26 +300,31 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
     }
 
     if (pathname === '/ip/v1/lookup' || pathname === '/ip/v1/region') {
+      metricRoute = '/ip/v1/lookup'
       if (method !== 'GET' && method !== 'HEAD') {
         sendJson(res, 405, { code: 405, success: false, message: 'Method Not Allowed' }, corsHeaders)
         return
       }
       if (!requireApiKey(req, res, corsHeaders)) return
+      const rateHeaders = enforceRateLimit(req, res, corsHeaders)
+      if (!rateHeaders) return
+
       const queryIp = url.searchParams.get('ip') || ''
-      const provider = resolveLookupProvider(url.searchParams)
+      const opts = resolveLookupOptions(url.searchParams)
       let targetIp = queryIp.trim()
       if (!targetIp) {
-        const client = extractClientIp(req, config.trustProxyHeaders)
+        const client = getClientIp(req)
         targetIp = client ? client.ip : ''
       }
       try {
-        const data = await regionService.lookup(targetIp, { provider })
+        const data = await regionService.lookup(targetIp, opts)
         sendJson(
           res,
           200,
           { code: 200, success: true, data },
           {
             ...corsHeaders,
+            ...rateHeaders,
             'Cache-Control': queryIp ? 'public, max-age=3600' : 'no-store',
           }
         )
@@ -227,31 +339,35 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
             errorCode: err?.code || 'LOOKUP_FAILED',
             message: err?.message || 'IP lookup failed',
           },
-          { ...corsHeaders, 'Cache-Control': 'no-store' }
+          { ...corsHeaders, ...rateHeaders, 'Cache-Control': 'no-store' }
         )
       }
       return
     }
 
     if (pathname === '/ip/v1/self') {
+      metricRoute = '/ip/v1/self'
       if (method !== 'GET' && method !== 'HEAD') {
         sendJson(res, 405, { code: 405, success: false, message: 'Method Not Allowed' }, corsHeaders)
         return
       }
       if (!requireApiKey(req, res, corsHeaders)) return
-      const client = extractClientIp(req, config.trustProxyHeaders)
+      const rateHeaders = enforceRateLimit(req, res, corsHeaders)
+      if (!rateHeaders) return
+
+      const client = getClientIp(req)
       if (!client) {
         sendJson(
           res,
           400,
           { code: 400, success: false, errorCode: 'CLIENT_IP_UNKNOWN', message: 'Unable to detect client IP' },
-          { ...corsHeaders, 'Cache-Control': 'no-store' }
+          { ...corsHeaders, ...rateHeaders, 'Cache-Control': 'no-store' }
         )
         return
       }
-      const provider = resolveLookupProvider(url.searchParams)
+      const opts = resolveLookupOptions(url.searchParams)
       try {
-        const geo = await regionService.lookup(client.ip, { provider })
+        const geo = await regionService.lookup(client.ip, opts)
         const uaInfo = parseUserAgent(req.headers['user-agent'])
         sendJson(
           res,
@@ -265,7 +381,7 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
               timestamp: new Date().toISOString(),
             },
           },
-          { ...corsHeaders, 'Cache-Control': 'no-store' }
+          { ...corsHeaders, ...rateHeaders, 'Cache-Control': 'no-store' }
         )
       } catch (err) {
         const status = Number(err?.status) || 500
@@ -273,16 +389,24 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
           res,
           status,
           { code: status, success: false, errorCode: err?.code || 'SELF_LOOKUP_FAILED', message: err?.message || 'Lookup failed' },
-          { ...corsHeaders, 'Cache-Control': 'no-store' }
+          { ...corsHeaders, ...rateHeaders, 'Cache-Control': 'no-store' }
         )
       }
       return
     }
 
     if (pathname === '/ip/v1/batch') {
+      metricRoute = '/ip/v1/batch'
       if (!requireApiKey(req, res, corsHeaders)) return
+      const rateHeaders = enforceRateLimit(req, res, corsHeaders)
+      if (!rateHeaders) return
+
+      const opts = resolveLookupOptions(url.searchParams)
       try {
         let ips = []
+        let bodyProvider
+        let bodyLang
+        let bodyFields
         if (method === 'GET') {
           const raw = url.searchParams.get('ips') || ''
           ips = raw
@@ -292,17 +416,24 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
         } else if (method === 'POST') {
           const body = await readJsonBody(req)
           ips = Array.isArray(body?.ips) ? body.ips : []
+          bodyProvider = body?.provider
+          bodyLang = body?.lang
+          bodyFields = Array.isArray(body?.fields) ? body.fields : undefined
         } else {
           sendJson(res, 405, { code: 405, success: false, message: 'Method Not Allowed' }, corsHeaders)
           return
         }
 
-        const results = await regionService.lookupBatch(ips)
+        const results = await regionService.lookupBatch(ips, {
+          provider: opts.provider || bodyProvider || 'ip2region',
+          lang: opts.lang || bodyLang,
+          fields: opts.fields || bodyFields,
+        })
         sendJson(
           res,
           200,
           { code: 200, success: true, data: results },
-          { ...corsHeaders, 'Cache-Control': 'no-store' }
+          { ...corsHeaders, ...rateHeaders, 'Cache-Control': 'no-store' }
         )
       } catch (err) {
         const status = Number(err?.status) || 400
@@ -315,12 +446,13 @@ export function createIpRegionServer({ config, regionService, xdbUpdater = null,
             errorCode: err?.code || 'BATCH_FAILED',
             message: err?.message || 'Batch lookup failed',
           },
-          { ...corsHeaders, 'Cache-Control': 'no-store' }
+          { ...corsHeaders, ...rateHeaders, 'Cache-Control': 'no-store' }
         )
       }
       return
     }
 
+    metricRoute = 'not_found'
     sendJson(res, 404, { code: 404, success: false, message: 'Not Found' }, corsHeaders)
   })
 }

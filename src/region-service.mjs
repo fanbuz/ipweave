@@ -9,7 +9,11 @@ import {
   newWithVectorIndex,
   verifyFromFile,
 } from 'ip2region.js'
+import { localizeGeoResult, normalizeLangOption } from './i18n.mjs'
 import { formatRegionSummary, isPrivateOrReservedIp, normalizeIp, parseRegionString } from './ip-utils.mjs'
+import { MmdbProvider } from './mmdb-provider.mjs'
+import { NetworkClassifier } from './network-classifier.mjs'
+import { OnlineEnricher } from './online-providers.mjs'
 
 export class IpRegionError extends Error {
   constructor(message, { status = 400, code = 'INVALID_IP' } = {}) {
@@ -21,6 +25,7 @@ export class IpRegionError extends Error {
 }
 
 const CHINA_REGION_CODES = new Set(['CN', 'HK', 'MO', 'TW'])
+const INTERNAL_LOCALE_KEYS = ['countryZh', 'countryEn', 'provinceZh', 'provinceEn', 'cityZh', 'cityEn']
 
 function createSearcher(version, dbPath, policy, shouldVerify) {
   if (!dbPath || !fs.existsSync(dbPath)) {
@@ -52,25 +57,39 @@ function closeSearcherSafely(searcher) {
 
 function normalizeProvider(provider, defaultMode) {
   const p = String(provider || '').trim().toLowerCase()
-  if (p === 'ip2region' || p === 'local' || p === 'offline') return 'off'
-  if (p === 'ipsb' || p === 'enrich') return 'enrich'
-  if (p === 'fallback') return 'fallback'
-  return defaultMode || 'off'
+  if (p === 'ip2region' || p === 'local' || p === 'offline') return { mode: 'off', targetId: null }
+  if (p === 'mmdb') return { mode: 'mmdb', targetId: null }
+  if (p === 'cached') return { mode: 'cached', targetId: null }
+  if (p === 'enrich') return { mode: 'enrich', targetId: null }
+  if (p === 'fallback') return { mode: 'fallback', targetId: null }
+  if (p === 'ipsb' || p === 'ipwhois') return { mode: 'enrich', targetId: p }
+  return { mode: defaultMode || 'off', targetId: null }
 }
 
-function shouldQueryIpSb(base, mode) {
-  if (mode === 'off') return false
-  if (mode === 'enrich') return true
+function shouldQueryOnline(base, mode) {
+  if (mode === 'off' || mode === 'mmdb') return false
+  if (mode === 'enrich' || mode === 'cached') return true
   if (mode === 'fallback') return !base.country
   return !base.country || base.countryCode !== 'CN' || !base.city || !base.isp
 }
 
-function mergeIpSbResult(base, ipsb) {
+function mergeExternalGeo(base, ext, sourceLabel, { preserveEnglishNames = false } = {}) {
   const sameChinaScope =
-    base.countryCode === 'CN' && (!ipsb.countryCode || CHINA_REGION_CODES.has(ipsb.countryCode))
+    base.countryCode === 'CN' && (!ext.countryCode || CHINA_REGION_CODES.has(ext.countryCode))
+
+  const localeExtras = preserveEnglishNames
+    ? {
+        countryZh: ext.countryZh || base.countryZh || '',
+        countryEn: ext.country || base.countryEn || '',
+        provinceZh: ext.provinceZh || base.provinceZh || '',
+        provinceEn: ext.province || base.provinceEn || '',
+        cityZh: ext.cityZh || base.cityZh || '',
+        cityEn: ext.city || base.cityEn || '',
+      }
+    : {}
 
   if (sameChinaScope) {
-    const isp = base.isp || ipsb.asnOrganization || ipsb.isp || ipsb.organization
+    const isp = base.isp || ext.asnOrganization || ext.isp || ext.organization
     const { location, summary } = formatRegionSummary({
       country: base.country,
       province: base.province,
@@ -79,33 +98,35 @@ function mergeIpSbResult(base, ipsb) {
     })
     return {
       ...base,
+      ...localeExtras,
       isp,
       location,
       summary,
-      asn: ipsb.asn,
-      asnOrganization: ipsb.asnOrganization,
-      organization: ipsb.organization,
-      timezone: ipsb.timezone,
-      latitude: ipsb.latitude,
-      longitude: ipsb.longitude,
-      source: base.country ? `${base.source}+ip.sb` : 'ip.sb',
+      asn: ext.asn ?? base.asn ?? null,
+      asnOrganization: ext.asnOrganization || base.asnOrganization || '',
+      organization: ext.organization || base.organization || '',
+      timezone: ext.timezone || base.timezone || '',
+      latitude: ext.latitude ?? base.latitude ?? null,
+      longitude: ext.longitude ?? base.longitude ?? null,
+      source: base.country ? `${base.source}+${sourceLabel}` : sourceLabel,
     }
   }
 
-  // Prefer ip.sb cohesive geo hierarchy outside CN or on cross-region BGP announcements
-  const useIpsbGeo = Boolean(ipsb.country)
-  const sameCountry = Boolean(base.countryCode && ipsb.countryCode && base.countryCode === ipsb.countryCode)
-  const countryCode = useIpsbGeo ? (ipsb.countryCode || base.countryCode) : base.countryCode
-  const country = useIpsbGeo ? ipsb.country : base.country
-  const province = useIpsbGeo ? ipsb.province : base.province
-  const city = useIpsbGeo ? ipsb.city : base.city
+  // Outside China or on cross-region BGP mismatch, adopt ext's cohesive geo tuple
+  const useExtGeo = Boolean(ext.country)
+  const sameCountry = Boolean(base.countryCode && ext.countryCode && base.countryCode === ext.countryCode)
+  const countryCode = useExtGeo ? (ext.countryCode || base.countryCode) : base.countryCode
+  const country = useExtGeo ? ext.country : base.country
+  const province = useExtGeo ? ext.province : base.province
+  const city = useExtGeo ? ext.city : base.city
   const isp = sameCountry
-    ? base.isp || ipsb.asnOrganization || ipsb.isp || ipsb.organization
-    : ipsb.asnOrganization || ipsb.isp || ipsb.organization || base.isp
+    ? base.isp || ext.asnOrganization || ext.isp || ext.organization
+    : ext.asnOrganization || ext.isp || ext.organization || base.isp
   const { location, summary } = formatRegionSummary({ country, province, city, isp })
 
   return {
     ...base,
+    ...localeExtras,
     countryCode,
     country,
     province,
@@ -113,44 +134,68 @@ function mergeIpSbResult(base, ipsb) {
     isp,
     location,
     summary,
-    asn: ipsb.asn,
-    asnOrganization: ipsb.asnOrganization,
-    organization: ipsb.organization,
-    timezone: ipsb.timezone,
-    latitude: ipsb.latitude,
-    longitude: ipsb.longitude,
-    source: base.country ? `${base.source}+ip.sb` : 'ip.sb',
+    asn: ext.asn ?? base.asn ?? null,
+    asnOrganization: ext.asnOrganization || base.asnOrganization || '',
+    organization: ext.organization || base.organization || '',
+    timezone: ext.timezone || base.timezone || '',
+    latitude: ext.latitude ?? base.latitude ?? null,
+    longitude: ext.longitude ?? base.longitude ?? null,
+    source: base.country ? `${base.source}+${sourceLabel}` : sourceLabel,
   }
 }
 
+function finalizePublicResult(result) {
+  const clean = { ...result }
+  for (const k of INTERNAL_LOCALE_KEYS) {
+    delete clean[k]
+  }
+  return clean
+}
+
+export function projectFields(data, fields) {
+  if (!fields || fields.length === 0) return data
+  const out = {}
+  for (const field of fields) {
+    if (Object.hasOwn(data, field)) {
+      out[field] = data[field]
+    }
+  }
+  return out
+}
+
 export class RegionService {
-  constructor({ config, cache, ipSbClient = null }) {
+  constructor({ config, cache, ipSbClient = null, onlineEnricher = null, mmdbProvider = null, classifier = null }) {
     this.config = config
     this.cache = cache
-    this.ipSbClient = ipSbClient
+    this.onlineEnricher = onlineEnricher || (ipSbClient ? new OnlineEnricher([ipSbClient]) : null)
+    this.mmdbProvider =
+      mmdbProvider || new MmdbProvider({ cityPath: config.mmdbCityPath, asnPath: config.mmdbAsnPath })
+    this.classifier = classifier || new NetworkClassifier({ riskCidrPath: config.riskCidrPath })
+
     this.v4Searcher = createSearcher(IPv4, config.xdbV4Path, config.cachePolicy, config.verifyXdb)
     this.v6Searcher = createSearcher(IPv6, config.xdbV6Path, config.cachePolicy, config.verifyXdb)
-    if (!this.v4Searcher && !this.v6Searcher && !this.ipSbClient?.enabled) {
-      throw new Error(`No valid xdb database found at ${config.xdbV4Path} or ${config.xdbV6Path}`)
+    if (!this.v4Searcher && !this.v6Searcher && !this.mmdbProvider.enabled && !this.onlineEnricher?.enabled) {
+      throw new Error(`No valid xdb or mmdb database found at ${config.xdbV4Path} or ${config.xdbV6Path}`)
     }
     this.metrics = {
       totalLookups: 0,
       ipv4Hits: 0,
       ipv6Hits: 0,
       privateHits: 0,
-      ipsbEnriched: 0,
+      mmdbHits: 0,
+      onlineEnriched: 0,
       xdbReloads: 0,
     }
   }
 
   /**
-   * Atomically swap in-memory searchers after an xdb update; keeps existing
-   * searchers untouched if loading the replacement fails.
+   * Atomically swap in-memory searchers, optional MMDB readers, and risk rules;
+   * keeps existing instances untouched if loading replacement fails.
    */
   reloadXdb() {
     const nextV4 = createSearcher(IPv4, this.config.xdbV4Path, this.config.cachePolicy, this.config.verifyXdb)
     const nextV6 = createSearcher(IPv6, this.config.xdbV6Path, this.config.cachePolicy, this.config.verifyXdb)
-    if (!nextV4 && !nextV6) {
+    if (!nextV4 && !nextV6 && !this.mmdbProvider?.enabled) {
       throw new Error('Reload aborted: neither v4 nor v6 xdb could be loaded')
     }
 
@@ -158,6 +203,8 @@ export class RegionService {
     const prevV6 = this.v6Searcher
     this.v4Searcher = nextV4
     this.v6Searcher = nextV6
+    this.mmdbProvider?.reload()
+    this.classifier?.reload()
     this.cache?.clear()
     this.metrics.xdbReloads += 1
 
@@ -167,18 +214,25 @@ export class RegionService {
   }
 
   getStatus() {
+    const onlineStatus = this.onlineEnricher ? this.onlineEnricher.getStatus() : null
     return {
       cachePolicy: this.config.cachePolicy,
       ipv4Loaded: Boolean(this.v4Searcher),
       ipv6Loaded: Boolean(this.v6Searcher),
+      mmdb: this.mmdbProvider ? this.mmdbProvider.getStatus() : null,
       ipsbMode: this.config.ipsbMode || 'off',
-      metrics: { ...this.metrics },
+      onlineProviders: this.config.onlineProviders || [],
+      metrics: {
+        ...this.metrics,
+        ipsbEnriched: this.metrics.onlineEnriched,
+      },
       cache: this.cache ? this.cache.snapshotStats() : null,
-      ipsb: this.ipSbClient ? this.ipSbClient.getStatus() : null,
+      ipsb: onlineStatus?.providers?.ipsb || null,
+      online: onlineStatus,
     }
   }
 
-  async _lookupBase(ip, version) {
+  async _lookupOffline(ip, version) {
     const cacheKey = `${version}:${ip}`
     const cached = this.cache?.get(cacheKey)
     if (cached) {
@@ -186,61 +240,61 @@ export class RegionService {
     }
 
     const searcher = version === 4 ? this.v4Searcher : this.v6Searcher
-    if (!searcher) {
-      if (this.ipSbClient?.enabled && (this.config.ipsbMode || 'off') !== 'off') {
-        return {
-          ip,
-          version,
-          isPrivate: false,
-          countryCode: '',
-          country: '',
-          province: '',
-          city: '',
-          isp: '',
-          location: '',
-          summary: '',
-          raw: '',
-          source: `ip2region-v${version}`,
-        }
-      }
-      throw new IpRegionError(`IPv${version} database not loaded`, {
-        status: 503,
-        code: 'XDB_NOT_LOADED',
-      })
-    }
-
-    if (version === 4) {
-      this.metrics.ipv4Hits += 1
-    } else {
-      this.metrics.ipv6Hits += 1
-    }
-
-    const raw = await searcher.search(ip)
-    const parsed = parseRegionString(raw)
-    const result = {
+    let base = {
       ip,
       version,
       isPrivate: false,
-      ...parsed,
-      source: `ip2region-v${version}`,
+      countryCode: '',
+      country: '',
+      province: '',
+      city: '',
+      isp: '',
+      location: '',
+      summary: '',
+      raw: '',
+      source: '',
     }
 
-    this.cache?.set(cacheKey, result)
-    return result
+    if (searcher) {
+      if (version === 4) {
+        this.metrics.ipv4Hits += 1
+      } else {
+        this.metrics.ipv6Hits += 1
+      }
+      const raw = await searcher.search(ip)
+      base = {
+        ...base,
+        ...parseRegionString(raw),
+        source: `ip2region-v${version}`,
+      }
+    }
+
+    if (this.mmdbProvider?.enabled) {
+      const mmdb = this.mmdbProvider.lookup(ip)
+      if (mmdb) {
+        this.metrics.mmdbHits += 1
+        base = mergeExternalGeo(base, mmdb, 'mmdb', { preserveEnglishNames: true })
+      }
+    }
+
+    this.cache?.set(cacheKey, base)
+    return base
   }
 
-  async lookup(rawIp, { provider } = {}) {
+  async lookup(rawIp, { provider, lang, fields } = {}) {
     const normalized = normalizeIp(rawIp)
     if (!normalized) {
       throw new IpRegionError('Invalid IPv4 or IPv6 address', { status: 400, code: 'INVALID_IP' })
     }
 
     const { ip, version } = normalized
+    const effectiveLang = normalizeLangOption(lang) || this.config.defaultLang || 'auto'
     this.metrics.totalLookups += 1
 
+    let resolved
     if (isPrivateOrReservedIp(ip, version)) {
       this.metrics.privateHits += 1
-      return {
+      resolved = {
         ip,
         version,
         isPrivate: true,
@@ -254,36 +308,48 @@ export class RegionService {
         raw: '0|0|内网IP|内网IP|',
         source: 'builtin-private',
       }
-    }
+    } else {
+      const base = await this._lookupOffline(ip, version)
+      const { mode, targetId } = normalizeProvider(provider, this.config.ipsbMode || 'off')
 
-    const base = await this._lookupBase(ip, version)
-    const effectiveMode = normalizeProvider(provider, this.config.ipsbMode || 'off')
-    if (!this.ipSbClient?.enabled || !shouldQueryIpSb(base, effectiveMode)) {
-      if (!base.country) {
-        throw new IpRegionError(`IPv${version} database not loaded`, {
-          status: 503,
-          code: 'XDB_NOT_LOADED',
-        })
+      if (!this.onlineEnricher?.enabled || !shouldQueryOnline(base, mode)) {
+        if (!base.country) {
+          throw new IpRegionError(`IPv${version} database not loaded`, {
+            status: 503,
+            code: 'XDB_NOT_LOADED',
+          })
+        }
+        resolved = base
+      } else {
+        const hit =
+          mode === 'cached'
+            ? this.onlineEnricher.lookupCachedOnly(ip, targetId)
+            : await this.onlineEnricher.lookup(ip, targetId)
+
+        if (!hit) {
+          if (!base.country) {
+            throw new IpRegionError('IP geolocation upstream unavailable', {
+              status: 503,
+              code: 'LOOKUP_UNAVAILABLE',
+            })
+          }
+          resolved = base
+        } else {
+          this.metrics.onlineEnriched += 1
+          resolved = mergeExternalGeo(base, hit.data, hit.providerName)
+        }
       }
-      return base
     }
 
-    const ipsb = await this.ipSbClient.lookup(ip)
-    if (!ipsb) {
-      if (!base.country) {
-        throw new IpRegionError('IP geolocation upstream unavailable', {
-          status: 503,
-          code: 'LOOKUP_UNAVAILABLE',
-        })
-      }
-      return base
+    const withRisk = {
+      ...resolved,
+      ...this.classifier.classify(resolved),
     }
-
-    this.metrics.ipsbEnriched += 1
-    return mergeIpSbResult(base, ipsb)
+    const localized = finalizePublicResult(localizeGeoResult(withRisk, effectiveLang))
+    return projectFields(localized, fields)
   }
 
-  async lookupBatch(rawIps, { provider = 'ip2region' } = {}) {
+  async lookupBatch(rawIps, { provider = 'ip2region', lang, fields } = {}) {
     if (!Array.isArray(rawIps) || rawIps.length === 0) {
       throw new IpRegionError('ips must be a non-empty array', { status: 400, code: 'INVALID_BATCH' })
     }
@@ -294,18 +360,45 @@ export class RegionService {
       })
     }
 
-    const results = []
-    for (const raw of rawIps) {
+    // Deduplicate normalized IPs within a batch before hitting searchers/upstreams
+    const dedupPromises = new Map()
+    const entries = rawIps.map(raw => {
       const key = String(raw ?? '').trim()
-      try {
-        const data = await this.lookup(key, { provider })
-        results.push({ ip: data.ip, success: true, data })
-      } catch (err) {
+      const norm = normalizeIp(key)
+      if (!norm) {
+        return { key, norm: null }
+      }
+      if (!dedupPromises.has(norm.ip)) {
+        dedupPromises.set(
+          norm.ip,
+          this.lookup(norm.ip, { provider, lang, fields })
+            .then(data => ({ ok: true, data }))
+            .catch(err => ({ ok: false, err }))
+        )
+      }
+      return { key, norm }
+    })
+
+    const results = []
+    for (const item of entries) {
+      if (!item.norm) {
         results.push({
-          ip: key,
+          ip: item.key,
           success: false,
-          errorCode: err?.code || 'INVALID_IP',
-          message: err?.message || 'Lookup failed',
+          errorCode: 'INVALID_IP',
+          message: 'Invalid IPv4 or IPv6 address',
+        })
+        continue
+      }
+      const outcome = await dedupPromises.get(item.norm.ip)
+      if (outcome.ok) {
+        results.push({ ip: item.norm.ip, success: true, data: outcome.data })
+      } else {
+        results.push({
+          ip: item.key,
+          success: false,
+          errorCode: outcome.err?.code || 'INVALID_IP',
+          message: outcome.err?.message || 'Lookup failed',
         })
       }
     }

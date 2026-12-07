@@ -1,6 +1,6 @@
 {
   "name": "ipweave",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Hybrid GeoIP aggregator weaving offline ip2region (v4/v6) with live ASN enrichment & zero-downtime hot reload.",
   "type": "module",
   "license": "MIT",
@@ -33,6 +33,7 @@
     "sync-xdb": "node scripts/sync-xdb.mjs"
   },
   "dependencies": {
-    "ip2region.js": "^3.1.8"
+    "ip2region.js": "^3.1.8",
+    "maxmind": "^5.1.1"
   }
 }
