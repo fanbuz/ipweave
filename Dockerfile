@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:25-alpine
 
 ARG XDB_V4_URL=""
 ARG XDB_V6_URL=""
