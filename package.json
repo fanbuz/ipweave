@@ -34,7 +34,7 @@
     "sync-xdb": "node scripts/sync-xdb.mjs"
   },
   "dependencies": {
-    "ip2region.js": "^3.1.8",
+    "ip2region.js": "^3.2.2",
     "maxmind": "^5.1.1"
   }
 }
